@@ -3,15 +3,12 @@ import json
 import os
 from pathlib import Path
 import shutil
-import re
-import tomllib
 from uuid import UUID
-from ipaddress import ip_address, AddressValueError
-from urllib.parse import urlsplit
 
 from .base import ClientAdapter
 from .types import PreparedProject
 from ..deadline import tool_wait_seconds
+from ..providers import resolve_provider
 
 
 class CodexAdapter(ClientAdapter):
@@ -46,9 +43,13 @@ class CodexAdapter(ClientAdapter):
             command = [*prefix, '--', *command]
         return PreparedProject(command, workspace, prompt, env_overlay=project.env_overlay,
                                native_sessions=project.native_sessions, client_storage=project.client_storage,
-                               mcp_prefix=prefix)
+                               mcp_prefix=prefix, provider=project.provider)
 
     def prepare_project(self, config, instructions, tool_names):
+        provider = config.resolved_provider or resolve_provider(
+            api_provider=config.api_provider, provider_config=config.provider_config,
+            model=config.model, reasoning_effort=config.reasoning_effort,
+            legacy_profile=config.model_provider_profile, gateway=config.model_provider_gateway)
         workspace = config.output / "empty_workspace"
         workspace.mkdir()
         command = ["codex", "exec", "--ignore-user-config", "--skip-git-repo-check", "--json",
@@ -61,58 +62,12 @@ class CodexAdapter(ClientAdapter):
                    # JS can drop images before forwarding the tool result.
                    "-c", 'features.code_mode.direct_only_tool_namespaces=["mcp__manipulation"]',
                    "-c", "developer_instructions=" + json.dumps(instructions)]
-        if config.reasoning_effort is not None:
-            command += ['-c', 'model_reasoning_effort=' + json.dumps(config.reasoning_effort)]
-        if config.model_provider_profile is not None:
-            profile = config.model_provider_profile
-            if not re.fullmatch(r'[A-Za-z0-9_-]+', profile):
-                raise ValueError('Invalid model provider profile')
-            root = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
-            data = tomllib.loads((root / 'config.toml').read_text())
-            provider = data.get('model_providers', {}).get(profile)
-            if not isinstance(provider, dict) or not all(key in provider for key in
-                ('name', 'base_url', 'wire_api')):
-                raise ValueError('Codex model provider profile is incomplete')
-            provider = dict(provider)
-            provider.setdefault('requires_openai_auth', False)
-            env_key = provider.get('env_key')
-            if env_key is not None:
-                if not isinstance(env_key, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', env_key):
-                    raise ValueError('Invalid provider credential environment name')
-                if not os.environ.get(env_key):
-                    raise ValueError('Provider credential environment absent: ' + env_key)
-                # An explicitly selected API-key provider must never fall back
-                # to the user's ChatGPT subscription login.
-                provider['requires_openai_auth'] = False
-                # The CLI also loads its shared credential cache for background
-                # work. A revoked subscription refresh must not abort an
-                # independent, explicitly configured API-key episode. Keep
-                # credentials process-local; never edit the user's auth file.
-                command += ['-c', 'cli_auth_credentials_store="ephemeral"']
-            endpoint = urlsplit(provider['base_url'])
-            try:
-                private_http = endpoint.scheme == 'http' and ip_address(endpoint.hostname).is_private
-            except (AddressValueError, TypeError):
-                private_http = False
-            if not (endpoint.scheme == 'https' or private_http) or not endpoint.netloc or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
-                raise ValueError('Provider endpoint must be HTTPS or private-network HTTP without embedded credentials')
-            if config.model_provider_gateway is not None:
-                gateway = urlsplit(config.model_provider_gateway)
-                if (gateway.scheme != 'http' or gateway.hostname not in {'127.0.0.1', '::1'}
-                        or gateway.username or gateway.password or gateway.query or gateway.fragment
-                        or gateway.path not in {'', '/'}):
-                    raise ValueError('Provider gateway must be a loopback HTTP base URL without credentials or path')
-                provider['base_url'] = config.model_provider_gateway.rstrip('/')
-            command += ['-c', 'model_provider=' + json.dumps(profile)]
-            for key in ('name', 'base_url', 'requires_openai_auth', 'wire_api'):
-                command += ['-c', f'model_providers.{profile}.{key}=' + json.dumps(provider[key])]
-            if env_key is not None:
-                command += ['-c', f'model_providers.{profile}.env_key=' + json.dumps(env_key)]
-            for key in ('request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms'):
-                if key in provider:
-                    if type(provider[key]) is not int or provider[key] < 0:
-                        raise ValueError('Provider retry and timeout options must be nonnegative integers')
-                    command += ['-c', f'model_providers.{profile}.{key}=' + str(provider[key])]
+        effort = config.reasoning_effort if config.reasoning_effort is not None else (provider.reasoning_effort if provider else None)
+        if effort is not None:
+            command += ['-c', 'model_reasoning_effort=' + json.dumps(effort)]
+        if provider:
+            for key, value in provider.codex_overrides(config.output).items():
+                command += ['-c', key + '=' + json.dumps(value)]
         native_sessions = None
         storage = None
         prefix = []
@@ -151,4 +106,5 @@ class CodexAdapter(ClientAdapter):
             command += ["-c", f"mcp_servers.manipulation.{key}=" + json.dumps(value)]
         command += ["-"]
         return PreparedProject(command, None, config.prompt, native_sessions=native_sessions,
-                               client_storage=storage, mcp_prefix=prefix)
+                               client_storage=storage, mcp_prefix=prefix,
+                               provider=provider.public_record() if provider else None)

@@ -12,6 +12,9 @@ import hashlib
 import json
 from pathlib import Path
 from collections import Counter
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 
 # Written from task titles, without object counts, BDDL arrangements or a recipe.
@@ -137,10 +140,20 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--official',type=Path,required=True);p.add_argument('--bddl',type=Path,required=True);p.add_argument('--capabilities',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--instruction-mode', choices=['existing','mixed-coarse'], default='existing')
     p.add_argument('--client',choices=['codex','opencode','kimi','qwen'],default='codex')
+    p.add_argument('--api-provider', choices=['openai','kimi','qwen'])
+    p.add_argument('--provider-config', type=Path)
     p.add_argument('--model')
+    p.add_argument('--reasoning-effort')
     p.add_argument('--qwen-config',type=Path)
     a=p.parse_args()
     if (a.client=='qwen')!=(a.qwen_config is not None):p.error('Qwen requires --qwen-config; other clients must omit it')
+    if a.client!='codex' and (a.api_provider or a.provider_config or a.reasoning_effort):
+        p.error('API providers and reasoning effort require --client codex')
+    from manipulation_agent.providers import ProviderError, resolve_provider
+    try:
+        provider=resolve_provider(api_provider=a.api_provider,provider_config=a.provider_config,
+                                  model=a.model,reasoning_effort=a.reasoning_effort,require_credentials=False)
+    except ProviderError as exc:p.error(str(exc))
     raw=json.loads(a.official.read_text());tasks=raw['tasks'] if isinstance(raw,dict) else raw
     assert len(tasks)==len({t['id'] for t in tasks})==100
     caps={t['id']:t for t in json.loads(a.capabilities.read_text())}
@@ -163,11 +176,15 @@ def main():
         'instruction_mode':a.instruction_mode,
         'instruction_counts':dict(Counter(row['instruction_source'] for row in rows)),
         'controller_client':a.client+'_cli',
-        'model':a.model or ('Qwen/Qwen3.5-4B' if a.client=='qwen' else 'gpt-6.1-sol'),
-        'model_reasoning_effort':'low' if a.client=='codex' else None,'agent_profile':'skills',
+        'model':provider.model if provider else (a.model or ('Qwen/Qwen3.5-4B' if a.client=='qwen' else 'gpt-6.1-sol')),
+        'model_reasoning_effort':provider.reasoning_effort if provider else ((a.reasoning_effort or 'low') if a.client=='codex' else None),
+        'agent_profile':'skills',
         'episode_budget_policy':'unbounded','max_agent_steps':None,
         'max_actions':50,'max_sim_steps':20000,'model_timeout_seconds':None,
         'simulator_runtime_max_seconds':None,'startup_timeout_seconds':1200,'tasks':rows}
+    if provider:
+        result.update(api_provider=provider.id,controller_client='codex_cli')
+        if a.provider_config:result['provider_config']=str(a.provider_config.resolve())
     if a.qwen_config:result['qwen_config']=str(a.qwen_config.resolve())
     a.output.write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n');print(json.dumps({'tasks':len(rows),'instruction_counts':result['instruction_counts']}))
 

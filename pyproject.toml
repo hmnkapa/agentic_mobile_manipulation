@@ -26,6 +26,7 @@ where = ["src"]
 manipulation_agent = ["tasks.json", "replay_assets/*.html", "replay_assets/*.css", "replay_assets/*.js", "report_assets/*.css", "report_assets/*.js"]
 
 [tool.setuptools.data-files]
+"share/manipulation-agentic-system/providers" = ["configs/providers/openai.toml", "configs/providers/kimi.toml", "configs/providers/qwen.toml"]
 "share/manipulation-agentic-system/training" = ["configs/training/qwen35_4b_lora.toml", "configs/training/qwen35_4b_lora_img256.toml", "configs/training/qwen35_4b_lora_img64.toml", "configs/training/qwen35_4b_lora_img64_compact.toml", "configs/training/smoke.toml"]
 "share/manipulation-agentic-system/training/launch" = ["configs/training/launch/single_gpu.toml", "configs/training/launch/ddp_2gpu.toml"]
 "share/manipulation-agentic-system/skills/visual-manipulation" = ["skills/visual-manipulation/SKILL.md"]

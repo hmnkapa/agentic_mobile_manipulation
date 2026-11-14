@@ -35,6 +35,8 @@ from manipulation_agent.closure import closure_watchdog
 from manipulation_agent.clients.events import parse_events
 from manipulation_agent.clients.controller import controller_client, controller_prefix, controller_options, qwen_config_path
 from manipulation_agent.batch_storage import BatchStorage
+from manipulation_agent.providers.batch import resolve_manifest_provider, frozen_controller_options, verify_frozen_provider
+from manipulation_agent.providers import require_codex_version
 
 FINAL = {'passed','failed','blocked'}
 TRANSIENT_STORAGE_ERRORS = {errno.EIO, errno.ESTALE, errno.ETIMEDOUT,
@@ -92,7 +94,8 @@ def worker_configs(config):
                'base_port', 'minimum_free_gpu_mib', 'simulator_gpu_memory_admission', 'simulator_memory_max',
                'simulator_env', 'expected_gpu_uuid', 'memory_budget_gib', 'admission_delay_seconds',
                'simulator_appdata_path', 'simulator_tmpdir', 'startup_memory_gib',
-               'validated_driver_version', 'driver_validation_evidence', 'qwen_config'}
+               'validated_driver_version', 'driver_validation_evidence', 'qwen_config', 'provider_config',
+               'model_provider_profile', 'model_provider_gateway', 'isolate_client_storage'}
     result=[]; ids=set(); devices=set(); ports=set()
     for lane in lanes:
         if set(lane)-allowed: raise ValueError('Unsupported worker fields')
@@ -379,7 +382,27 @@ class Batch:
         else:
             client=shutil.which(name,path=self.environment.get('PATH'))
             if not client: raise RuntimeError('Model executable unavailable before any simulator launch')
-            subprocess.run([client,'--version'],check=True,capture_output=True,text=True,timeout=20)
+            version_probe=subprocess.run([client,'--version'],check=True,capture_output=True,text=True,timeout=20)
+            if self.manifest.get('api_provider'):require_codex_version(version_probe.stdout or '')
+        # Resolve API settings and credentials before any simulator allocation.
+        # Historical/adopted policies keep their original configuration.
+        self.api_providers={}
+        if self.manifest.get('api_provider'):
+            needs_credentials=any(r['status']=='planned' for r in self.rows)
+            for worker in self.workers:
+                self.api_providers[worker['id']]=resolve_manifest_provider(
+                    self.manifest,worker,require_credentials=needs_credentials)
+
+    def provider_options(self, row, controller):
+        provider=getattr(self,'api_providers',{}).get(self.c['id'])
+        if not provider:return []
+        verify_frozen_provider(row.get('model_provider'),provider)
+        provider.check_credentials(self.environment)
+        options=frozen_controller_options(provider,controller)
+        if not row.get('model_provider'):
+            self.update(row,api_provider=provider.id,model_provider=provider.public_record(),
+                        model=provider.model,model_reasoning_effort=provider.reasoning_effort)
+        return options
 
     def ssh(self, args, timeout=40):
         cmd=shlex.join(args) if isinstance(args,list) else args
@@ -998,6 +1021,7 @@ class Batch:
                         validated_driver_version=self.c['validated_driver_version'])
         self.journal(f'START {runid}; admitted worker {self.c["id"]}; unit {unit}.')
         try:
+            provider_flags=self.provider_options(row,controller)
             asset_cmd=[self.c['sim_python'],str(self.source/'scripts/behavior100_remote.py'),'assets',
                        '--manifest',str(self.root/'manifest.json'),'--index',str(row['index']),
                        '--data-root',self.c['data_root']]
@@ -1109,6 +1133,7 @@ class Batch:
                  '--timeout',str(seconds if seconds is not None else 0),'--execution-clock-command-json',
                  json.dumps(self.execution_clock_command(clock_path,seconds,row=row)),
                  '--agent-profile',self.manifest['agent_profile'],'--goal-skill',self.manifest.get('goal_skill','hierarchical')]
+            cmd+=provider_flags
             cmd+=controller_options(self.manifest,self.c)
             self.record_inference_pending(row,controller)
             with controller_log.open('w') as log:
@@ -1385,6 +1410,7 @@ class Batch:
              '--mcp-args-json',json.dumps(self.c['ssh'][1:]+[remote]),'--output',str(controller),
              '--timeout',str(self.manifest['model_timeout_seconds'] or 0),'--agent-profile',self.manifest['agent_profile'],
              '--goal-skill',self.manifest.get('goal_skill','hierarchical')]
+        cmd+=self.provider_options(row,controller)
         cmd+=controller_options(self.manifest,self.c)
         if row.get('execution_clock_path'):
             cmd+=['--execution-clock-command-json',json.dumps(self.execution_clock_command(
@@ -1419,6 +1445,7 @@ class Batch:
             'instruction_sha256','instruction_source','bddl_sha256','asset_sha256',
             'goal_predicates_offline_only','candidate_capabilities_offline_only',
             'source_commit','source_tree','evaluation_revision','model_provider_profile',
+            'api_provider','model_provider','model','model_reasoning_effort',
             'original_instruction','original_instruction_source','original_instruction_sha256',
             'instruction_correction','task_instructions_changed','episode_budget_policy',
             'max_agent_steps','custom_task_spec'}

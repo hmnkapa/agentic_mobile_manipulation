@@ -1,5 +1,7 @@
 # Agentic Mobile Manipulation
 
+API providers: see [OpenAI, Kimi K3.1 Pro and Qwen4-Max-Preview setup](docs/api_providers.md) for shared controller configuration and validation.
+
 An independent research system for **RGB observation -> LLM action and target selection -> idealized execution -> fresh observation** in OmniGibson.
 
 Maintained at [echo636/agentic_mobile_manipulation](https://github.com/echo636/agentic_mobile_manipulation). Reference repositories and existing navigation environments remain separate from this project.

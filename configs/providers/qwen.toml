@@ -1,0 +1,6 @@
+# Nonsecret API settings. Supply the selected provider's key through the environment.
+provider = "qwen"
+model = "qwen4-max-preview"
+reasoning_effort = "low"
+base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+env_key = "QWEN_API_KEY"

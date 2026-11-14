@@ -1,5 +1,9 @@
 # CLI policy adapters
 
+The Codex controller supports parallel OpenAI/Kimi/Qwen API providers using
+`--api-provider` and `--provider-config`. See [API provider setup and validation](../../../docs/api_providers.md).
+Supplier selection is independent of `--client`; existing CLI adapter names remain valid.
+
 `get_adapter(name)` exposes `probe()`, `prepare_project(config, instructions, tool_names)`,
 `run(prepared, output, timeout, on_start)`, and `parse(raw_path)`. Contracts are in
 `types.py`. The controller owns simulator/MCP preflight and the execution clock;

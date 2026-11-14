@@ -222,48 +222,53 @@ class ExecutionClockFileTests(unittest.TestCase):
 
 class ControllerDeadlineTests(unittest.TestCase):
     def setUp(self):
-        # These tests mock model execution; local CLI installation is unrelated
-        # to the deadline, handshake and controller-closure contracts below.
         capability = ClientCapability('codex', 'available', 'fixture', '/fixture/codex')
-        probe = patch('manipulation_agent.clients.codex.CodexAdapter.probe',
-                      return_value=capability)
+        probe = patch('manipulation_agent.clients.codex.CodexAdapter.probe', return_value=capability)
         probe.start()
         self.addCleanup(probe.stop)
 
+    @staticmethod
+    def write_finish(output):
+        (output / 'model_events.jsonl').write_text(json.dumps({
+            'type': 'item.completed', 'item': {
+                'type': 'mcp_tool_call', 'server': 'manipulation', 'tool': 'finish',
+                'result': {'content': [{'type': 'text', 'text': '{"ok":true,"closed":true}'}]}}}) + '\n')
+
+    def controller(self, name):
+        spec=importlib.util.spec_from_file_location(name,
+            Path(__file__).resolve().parents[1]/'scripts'/'run_codex_controller.py')
+        controller=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        return controller
+
     def test_handshake_consumes_remaining_task_time_before_model_wait(self):
-        path=Path(__file__).resolve().parents[1]/'scripts'/'run_codex_controller.py'
-        spec=importlib.util.spec_from_file_location('deadline_controller',path)
-        controller=importlib.util.module_from_spec(spec);spec.loader.exec_module(controller)
+        from manipulation_agent.clients.types import ClientRunResult
+        controller=self.controller('deadline_controller')
         with tempfile.TemporaryDirectory() as folder:
             output=Path(folder)/'controller';clock=[100.0];observed={}
             def preflight(*args,**kwargs):
                 observed['preflight_timeout']=kwargs['timeout']
                 clock[0]=130.0
                 return {'status':'passed'}
-            class Process:
-                pid=123456;returncode=0
-                def __init__(self,*args,**kwargs):self.stdout=kwargs['stdout']
-                def communicate(self,text,timeout):
-                    observed['model_timeout']=timeout
-                    self.stdout.write(json.dumps({'type':'item.completed','item':{
-                        'type':'mcp_tool_call','server':'manipulation','tool':'finish',
-                        'result':{'content':[{'type':'text','text':'{"closed":true}'}]}}})+'\n')
-                    clock[0]=149.0
-                    return None,None
+            def run(adapter, project, output, timeout, on_start):
+                observed['model_timeout']=timeout
+                on_start(123456)
+                self.write_finish(output)
+                clock[0]=149.0
+                return ClientRunResult(0,False,149.0,19.0,123456,finish_received=True)
             decode=json.loads
             def decode_after_policy(text,*args,**kwargs):
                 if text.startswith('{"type": "item.completed"'):clock[0]=151.0
                 return decode(text,*args,**kwargs)
-            argv=['controller','--model','fixture','--instruction','fixture','--mcp-command','fixture',
+            argv=['--model','fixture','--instruction','fixture','--mcp-command','fixture',
                   '--mcp-args-json','[]','--output',str(output),'--timeout','1800','--deadline-unix','150']
-            with patch('sys.argv',argv), patch('manipulation_agent.deadline.time.time',side_effect=lambda:clock[0]), \
+            with patch('manipulation_agent.deadline.time.time',side_effect=lambda:clock[0]), \
                  patch.object(controller,'check_server',side_effect=preflight), \
-                 patch.object(controller.subprocess,'Popen',Process), \
-                 patch.object(controller.subprocess,'check_output',return_value='fixture'), \
+                 patch('manipulation_agent.clients.codex.CodexAdapter.run',new=run), \
                  patch.object(controller,'source_version',return_value={'fixture':True}), \
                  patch.object(controller.json,'loads',side_effect=decode_after_policy), \
                  patch.object(controller,'export_summaries',return_value={}):
-                self.assertEqual(controller.main(),0)
+                self.assertEqual(controller.main(argv),0)
             self.assertEqual(observed,{'preflight_timeout':50.0,'model_timeout':20.0})
             record=json.loads((output/'controller.json').read_text())
             self.assertEqual(record['episode_deadline_unix'],150)
@@ -272,30 +277,24 @@ class ControllerDeadlineTests(unittest.TestCase):
             self.assertNotIn('timeout',record)
 
     def test_timeout_with_partial_raw_json_still_persists_controller_terminal_record(self):
-        path=Path(__file__).resolve().parents[1]/'scripts'/'run_codex_controller.py'
-        spec=importlib.util.spec_from_file_location('timeout_controller',path)
-        controller=importlib.util.module_from_spec(spec);spec.loader.exec_module(controller)
+        from manipulation_agent.clients.types import ClientRunResult
+        controller=self.controller('timeout_controller')
         with tempfile.TemporaryDirectory() as folder:
             output=Path(folder)/'controller';clock=[100.0]
-            class Process:
-                pid=123456;returncode=-15
-                def __init__(self,*args,**kwargs):self.stdout=kwargs['stdout']
-                def communicate(self,text,timeout):
-                    self.stdout.write('{"type":"unfinished')
-                    clock[0]=151
-                    raise controller.subprocess.TimeoutExpired('fixture',timeout)
-                def wait(self,timeout):return self.returncode
-            argv=['controller','--model','fixture','--instruction','fixture','--mcp-command','fixture',
+            def run(adapter, project, output, timeout, on_start):
+                self.assertEqual(timeout,50)
+                on_start(123456)
+                (output/'model_events.jsonl').write_text('{"type":"unfinished')
+                clock[0]=151.0
+                return ClientRunResult(-15,True,151.0,51.0,123456)
+            argv=['--model','fixture','--instruction','fixture','--mcp-command','fixture',
                   '--mcp-args-json','[]','--output',str(output),'--timeout','1800','--deadline-unix','150']
-            with patch('sys.argv',argv), patch('manipulation_agent.deadline.time.time',side_effect=lambda:clock[0]), \
+            with patch('manipulation_agent.deadline.time.time',side_effect=lambda:clock[0]), \
                  patch.object(controller,'check_server',return_value={'status':'passed'}), \
-                 patch.object(controller.subprocess,'Popen',Process), \
-                 patch.object(controller.subprocess,'check_output',return_value='fixture'), \
+                 patch('manipulation_agent.clients.codex.CodexAdapter.run',new=run), \
                  patch.object(controller,'source_version',return_value={'fixture':True}), \
-                 patch.object(controller.os,'killpg') as kill, \
                  patch.object(controller,'export_summaries',return_value={}):
-                self.assertEqual(controller.main(),-15)
-            kill.assert_called_once_with(123456,controller.signal.SIGTERM)
+                self.assertEqual(controller.main(argv),-15)
             record=json.loads((output/'controller.json').read_text())
             self.assertEqual(record['termination_reason'],'episode_deadline_exceeded')
             self.assertTrue(record['timeout'])
@@ -303,42 +302,34 @@ class ControllerDeadlineTests(unittest.TestCase):
             self.assertEqual((output/'model_events.jsonl').read_text(),'{"type":"unfinished')
 
     def test_private_clock_arms_after_handshake_and_before_model_with_full_execution_budget(self):
-        path=Path(__file__).resolve().parents[1]/'scripts'/'run_codex_controller.py'
-        spec=importlib.util.spec_from_file_location('execution_clock_controller',path)
-        controller=importlib.util.module_from_spec(spec);spec.loader.exec_module(controller)
+        from manipulation_agent.clients.types import ClientRunResult
+        controller=self.controller('execution_clock_controller')
         with tempfile.TemporaryDirectory() as folder:
             output=Path(folder)/'controller';clock_path=Path(folder)/'execution_clock.json'
-            now=[100.0];order=[];waits={}
+            current=[100.0];order=[];waits={}
             def preflight(*args,**kwargs):
                 self.assertFalse(clock_path.exists());order.append('handshake')
-                waits['handshake']=kwargs['timeout'];now[0]=130.0
+                waits['handshake']=kwargs['timeout'];current[0]=130.0
                 return {'status':'passed'}
             def arm(command,**kwargs):
                 self.assertEqual(command,['fixture-clock']);self.assertEqual(order,['handshake'])
                 order.append('clock')
                 return type('Completed',(),{'stdout':json.dumps(write_execution_clock(clock_path,1800))})()
-            class Process:
-                pid=123456;returncode=0
-                def __init__(self,*args,**kwargs):
-                    assert clock_path.exists()
-                    order.append('model');self.stdout=kwargs['stdout']
-                def communicate(self,text,timeout):
-                    waits['model']=timeout
-                    self.stdout.write(json.dumps({'type':'item.completed','item':{
-                        'type':'mcp_tool_call','server':'manipulation','tool':'finish',
-                        'result':{'content':[{'type':'text','text':'{"closed":true}'}]}}})+'\n')
-                    return None,None
-            argv=['controller','--model','fixture','--instruction','fixture','--mcp-command','fixture',
+            def run(adapter, project, output, timeout, on_start):
+                self.assertTrue(clock_path.exists())
+                order.append('model');waits['model']=timeout
+                on_start(123456);self.write_finish(output)
+                return ClientRunResult(0,False,130.0,0.0,123456,finish_received=True)
+            argv=['--model','fixture','--instruction','fixture','--mcp-command','fixture',
                   '--mcp-args-json','[]','--output',str(output),'--timeout','1800',
                   '--execution-clock-command-json','["fixture-clock"]']
-            with patch('sys.argv',argv), patch('manipulation_agent.deadline.time.time',side_effect=lambda:now[0]), \
+            with patch('manipulation_agent.deadline.time.time',side_effect=lambda:current[0]), \
                  patch.object(controller,'check_server',side_effect=preflight), \
                  patch.object(controller.subprocess,'run',side_effect=arm), \
-                 patch.object(controller.subprocess,'Popen',Process), \
-                 patch.object(controller.subprocess,'check_output',return_value='fixture'), \
+                 patch('manipulation_agent.clients.codex.CodexAdapter.run',new=run), \
                  patch.object(controller,'source_version',return_value={'fixture':True}), \
                  patch.object(controller,'export_summaries',return_value={}):
-                self.assertEqual(controller.main(),0)
+                self.assertEqual(controller.main(argv),0)
             self.assertEqual(order,['handshake','clock','model'])
             self.assertEqual(waits,{'handshake':90,'model':1800})
             record=json.loads((output/'controller.json').read_text())

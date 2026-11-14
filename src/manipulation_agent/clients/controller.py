@@ -7,6 +7,8 @@ def controller_client(manifest):
     name=manifest.get('controller_client','codex_cli').removesuffix('_cli')
     if name not in {'codex','opencode','kimi','qwen'}:
         raise ValueError('Unsupported controller client')
+    if manifest.get('api_provider') and name!='codex':
+        raise ValueError('API providers require the Codex controller')
     return name
 
 
@@ -32,6 +34,7 @@ def controller_options(manifest, worker):
     if manifest.get('model_reasoning_effort'):
         command+=['--reasoning-effort',manifest['model_reasoning_effort']]
     for field in ('model_provider_profile','model_provider_gateway'):
-        if worker.get(field):command+=['--'+field.replace('_','-'),worker[field]]
+        if worker.get(field) and not manifest.get('api_provider'):
+            command+=['--'+field.replace('_','-'),worker[field]]
     if worker.get('isolate_client_storage'):command+=['--isolate-client-storage']
     return command

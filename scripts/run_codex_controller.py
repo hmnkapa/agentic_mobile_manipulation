@@ -13,8 +13,7 @@ import shutil
 import signal
 import sys
 import itertools
-import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from manipulation_agent.clients import ClientConfig, get_adapter
 from manipulation_agent.clients.events import write_derived_events
@@ -25,17 +24,13 @@ from manipulation_agent.records import now, write_json, source_version
 from manipulation_agent.model_trace import export_summaries
 from manipulation_agent.mcp_preflight import check_server
 from manipulation_agent.deadline import EpisodeDeadline, validate_execution_clock
+from manipulation_agent.providers import SPECS, ProviderError, resolve_provider, classify_error, require_codex_version
 
 
 def rate_limit_error(events):
     """Only a terminal transient provider failure permits same-session recovery."""
-    terminal = next((event for event in reversed(events) if event.get('type') == 'turn.failed'), None)
-    if terminal is None:
-        return False
-    message = str(terminal.get('message') or terminal.get('error') or '')
-    return (bool(re.search(r'\b(?:429 Too Many Requests|(?:status|HTTP) (?:429|500|502|503|504)\b)', message))
-            or 'API_KEY_CONCURRENCY_QUEUE_' in message
-            or 'stream disconnected before completion' in message)
+    failure = classify_error(events)
+    return bool(failure and failure['retryable'])
 
 
 def codex_thread_id(events):
@@ -50,13 +45,15 @@ def main(argv=None, *, allow_client=False):
     if allow_client:
         p.add_argument('--client', choices=['codex', 'opencode', 'kimi', 'qwen'], default='codex')
         p.add_argument('--probe', action='store_true', help='Report installed CLI capabilities; does not call a model')
-    p.add_argument("--model")
+    p.add_argument('--model')
+    p.add_argument('--api-provider', choices=list(SPECS))
+    p.add_argument('--provider-config', type=Path, help='Nonsecret provider TOML; requires --api-provider')
     p.add_argument('--qwen-config', type=Path, help='Local native-interface Qwen model locations and GPU')
     p.add_argument("--instruction", required=not probing)
     p.add_argument("--mcp-command", required=not probing)
     p.add_argument("--mcp-args-json", required=not probing)
     p.add_argument("--output", type=Path, required=not probing)
-    p.add_argument("--timeout", type=int, default=None,help='Controller wall timeout; default 900, Qwen defaults to unbounded')
+    p.add_argument('--timeout', type=int, help='Controller wall timeout; API providers and local Qwen default to unbounded (0); legacy default 900')
     timing=p.add_mutually_exclusive_group()
     timing.add_argument('--deadline-unix', type=float,
                         help='Legacy absolute deadline; preserved for existing run configurations')
@@ -66,7 +63,7 @@ def main(argv=None, *, allow_client=False):
                    help='Use per-run native sessions and logs without changing HOME, CODEX_HOME or authentication')
     p.add_argument('--agent-profile', choices=['minimal','skills','workflow'], default='skills')
     p.add_argument('--goal-skill',choices=['hierarchical','none'],default='hierarchical')
-    p.add_argument('--reasoning-effort', choices=['low','medium','high','xhigh'])
+    p.add_argument('--reasoning-effort', choices=['low','medium','high','xhigh','max'])
     p.add_argument('--model-provider-profile', help='Use only this provider from the existing Codex config')
     p.add_argument('--model-provider-gateway', help='Optional loopback request queue for this provider')
     p.add_argument('--rate-limit-resumes', '--provider-error-resumes', type=int, default=None,
@@ -74,12 +71,46 @@ def main(argv=None, *, allow_client=False):
     p.add_argument('--resume-backoff-seconds', type=int, default=90)
     args = p.parse_args(argv)
     client = getattr(args, 'client', 'codex')
+    if client != 'codex' and (args.api_provider or args.provider_config):
+        p.error('API providers require --client codex')
+    provider = None
+    try:
+        provider = resolve_provider(api_provider=args.api_provider, provider_config=args.provider_config,
+            model=args.model, reasoning_effort=args.reasoning_effort,
+            legacy_profile=args.model_provider_profile, gateway=args.model_provider_gateway,
+            require_credentials=False)
+        if provider and not probing:provider.check_credentials()
+    except ProviderError as exc:
+        failure = {'status': 'unsupported', 'failure_stage': 'provider_preflight',
+                   'error': {'code': exc.code, 'message': str(exc)}, 'api_provider': args.api_provider,
+                   'model': provider.model if provider else args.model,
+                   'model_reasoning_effort': provider.reasoning_effort if provider else args.reasoning_effort,
+                   'model_provider': provider.public_record() if provider else None,
+                   'formal_finish_observed': False, 'task_success': None, 'exit_code': 3,
+                   'started_at': now(), 'finished_at': now()}
+        if args.output:
+            args.output.mkdir(parents=True, exist_ok=False)
+            write_json(args.output / 'controller.json', failure)
+        print(json.dumps(failure))
+        return 3
+    if provider:
+        args.model, args.reasoning_effort = provider.model, provider.reasoning_effort
     if args.model is None:args.model='Qwen/Qwen3.5-4B' if client=='qwen' else 'gpt-6.1-sol'
-    if args.timeout is None:args.timeout=0 if client=='qwen' else 900
+    if args.timeout is None:args.timeout=0 if args.api_provider or client=='qwen' else 900
     if client == 'codex' and args.reasoning_effort is None:args.reasoning_effort='low'
+    if provider and provider.reasoning_effort != args.reasoning_effort:
+        provider = replace(provider, reasoning_effort=args.reasoning_effort)
+    provider_metadata = {'api_provider': args.api_provider,
+                         'model_provider': provider.public_record() if provider else None}
     adapter = get_adapter(client)
-    if probing:
+    def probe_capability():
         capability = adapter.probe()
+        if args.api_provider and capability.status == 'available':
+            try:require_codex_version(capability.version)
+            except ProviderError as exc:capability=replace(capability,status='unsupported',reason=str(exc))
+        return capability
+    if probing:
+        capability = probe_capability()
         print(json.dumps(asdict(capability)))
         return 0 if capability.status == 'available' else 3
     deadline=(EpisodeDeadline() if args.execution_clock_command_json is not None else
@@ -109,14 +140,15 @@ def main(argv=None, *, allow_client=False):
                           json.loads(args.mcp_args_json), args.output, args.timeout,
                           args.agent_profile, args.isolate_client_storage,
                           args.reasoning_effort, args.model_provider_profile, args.model_provider_gateway,
-                          args.qwen_config)
-    capability = adapter.probe()
+                          qwen_config=args.qwen_config, api_provider=args.api_provider, provider_config=args.provider_config,
+                          resolved_provider=provider)
+    capability = probe_capability()
     if capability.status != 'available':
         write_json(args.output / 'controller.json', {
             'started_at': now(), 'finished_at': now(), 'status': capability.status,
             'controller': client + '_cli', 'client_capability': asdict(capability),
             'model': args.model, 'model_reasoning_effort': args.reasoning_effort,
-            'agent_profile': args.agent_profile, 'exit_code': 3,
+            'agent_profile': args.agent_profile, 'exit_code': 3, **provider_metadata,
             'formal_finish_observed': False, 'tools_called': [], 'task_success': None})
         print(json.dumps(asdict(capability)))
         return 3
@@ -130,6 +162,7 @@ def main(argv=None, *, allow_client=False):
             'model': args.model, 'model_reasoning_effort': args.reasoning_effort,
             'agent_profile': args.agent_profile, 'exit_code': 3,
             'failure_stage': 'prepare_project', 'failure_type': type(exc).__name__, 'reason': str(exc),
+            **provider_metadata,
             'formal_finish_observed': False, 'tools_called': [], 'task_success': None})
         return 3
     command = project.argv
@@ -140,7 +173,8 @@ def main(argv=None, *, allow_client=False):
                 "agent_profile": args.agent_profile, "goal_skill": args.goal_skill,
                 "host": os.uname().nodename, "controller": client + "_cli", "command": command,
                 "instruction": args.instruction, "source": source_version(),
-                "client_version": capability.version, "client_capability": asdict(capability)}
+                "client_version": capability.version, "client_capability": asdict(capability),
+                **provider_metadata}
     if client=='qwen':
         request=json.loads((args.output/'qwen_request.json').read_text())
         metadata.update(qwen_config=request['runtime'],episode_budget_policy='unbounded',
@@ -257,6 +291,8 @@ def main(argv=None, *, allow_client=False):
     parsed = adapter.parse(args.output / 'model_events.jsonl')
     write_derived_events(args.output, parsed, client)
     events = parsed.raw_events
+    if failure := classify_error(events):
+        metadata['provider_failure'] = failure
     if parsed.invalid_lines:
         metadata['event_decode_errors'] = {'line_numbers': parsed.invalid_lines, 'raw_preserved': True}
     closed = parsed.formal_finish_observed
