@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from ..records import now
 
@@ -30,13 +30,14 @@ def image_hashes(value):
 
 
 @contextmanager
-def relay(upstream, output, *, max_requests=12, timeout=30, request_interval_seconds=0):
+def relay(upstream, output, *, max_requests=12, timeout=30, request_interval_seconds=0, direct=False):
     if not math.isfinite(request_interval_seconds) or request_interval_seconds < 0:
         raise ValueError('Request interval must be finite and nonnegative')
     output = Path(output)
     lock = threading.Lock()
     pacing_lock = threading.Lock()
     state = {'requests': 0, 'last_upstream_start': None}
+    open_upstream = build_opener(ProxyHandler({})).open if direct else urlopen
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -78,7 +79,7 @@ def relay(upstream, output, *, max_requests=12, timeout=30, request_interval_sec
                         time.sleep(max(0, request_interval_seconds - (time.monotonic() - last)))
                     state['last_upstream_start'] = time.monotonic()
                 try:
-                    response = urlopen(request, timeout=timeout)
+                    response = open_upstream(request, timeout=timeout)
                 except HTTPError as exc:
                     response = exc
                 with response:

@@ -87,7 +87,7 @@ def run_probe(api_provider, output, *, provider_config=None, model=None, reasoni
     mcp_args = ['-c', bootstrap, '--output', str(output), '--seed', str(seed)]
     try:
         with relay(provider.base_url, output, max_requests=max_requests, timeout=min(30, timeout),
-                   request_interval_seconds=request_interval_seconds) as (url, state):
+                   request_interval_seconds=request_interval_seconds, direct=provider.id == 'qwen') as (url, state):
             bounded_provider = replace(provider, gateway=url, request_max_retries=0, stream_max_retries=0)
             config = ClientConfig('codex', provider.model, INSTRUCTION, sys.executable, mcp_args, controller,
                                   timeout=timeout, agent_profile='minimal', reasoning_effort=provider.reasoning_effort,

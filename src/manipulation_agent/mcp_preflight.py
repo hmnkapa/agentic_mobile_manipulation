@@ -6,6 +6,7 @@ import selectors
 import subprocess
 import time
 from .records import now,write_json
+from .mcp_schema import schema_for_mcp
 
 
 def check_server(command,args,expected,output,timeout=90):
@@ -37,7 +38,10 @@ def check_server(command,args,expected,output,timeout=90):
             initialized=receive(1);send({'jsonrpc':'2.0','method':'notifications/initialized'})
             send({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}});tools=receive(2)['tools']
             wanted={t['name']:t['inputSchema'] for t in expected};found={t['name']:t['inputSchema'] for t in tools}
-            if wanted!=found:raise RuntimeError('MCP tool names or schemas differ from frozen controller catalog')
+            # Historical bridges use type arrays; new proxies advertise the
+            # equivalent anyOf spelling. Compare contracts, hash the actual wire.
+            normalized=lambda catalog:{name:schema_for_mcp(schema) for name,schema in catalog.items()}
+            if normalized(wanted)!=normalized(found):raise RuntimeError('MCP tool names or schemas differ from frozen controller catalog')
             record.update(status='passed',protocol_version=initialized.get('protocolVersion'),tool_names=sorted(found),
                           schema_sha256=hashlib.sha256(json.dumps(found,sort_keys=True).encode()).hexdigest())
             selector.close()

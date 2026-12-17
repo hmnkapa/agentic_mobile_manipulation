@@ -1,11 +1,12 @@
 """Provider contracts plus real Codex -> fake Responses -> real stdio MCP."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +63,41 @@ def test_configuration_precedence_and_per_model_reasoning_validation(tmp_path):
     with pytest.raises(ProviderError) as error:
         resolve_provider(api_provider='kimi', provider_config=config, require_credentials=False)
     assert 'should-not-be-echoed' not in str(error.value)
+
+
+@pytest.mark.parametrize('name', list(SPECS))
+def test_qwen_process_and_resume_connect_directly_without_changing_parent_environment(name, tmp_path, monkeypatch):
+    from manipulation_agent.clients.base import run_process
+    proxy_keys = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
+    for key in proxy_keys:
+        monkeypatch.setenv(key, 'http://127.0.0.1:1')
+    monkeypatch.setenv('NO_PROXY', 'localhost')
+    monkeypatch.setenv('no_proxy', 'localhost')
+    monkeypatch.setenv(SPECS[name].env_key, 'dummy-inherited-credential')
+    before = {key: os.environ[key] for key in (*proxy_keys, 'NO_PROXY', 'no_proxy')}
+    adapter = get_adapter('codex')
+    config = ClientConfig('codex', SPECS[name].model, 'fixture', 'python', [], tmp_path, api_provider=name)
+    project = adapter.prepare_project(config, 'fixture', ['initialize', 'act', 'finish'])
+    resumed = adapter.prepare_resume(project, '01a12027-d1b5-7c40-a929-4936344a9ad5', 'Continue')
+    assert resumed.env_overlay == project.env_overlay
+    assert SPECS[name].env_key not in project.env_overlay
+    for index, prepared in enumerate((project, resumed)):
+        output = tmp_path / f'environment-{index}'
+        output.mkdir()
+        code = ('import json,os; print(json.dumps({"type":"environment_probe",'
+                '"environment":{key:os.environ.get(key) for key in ' + repr(tuple(before)) + '},'
+                '"credential_present":bool(os.environ.get(' + repr(SPECS[name].env_key) + '))}))')
+        probe = replace(prepared, argv=[sys.executable, '-c', code], cwd=None, stdin=None)
+        result = run_process(probe, output, 5)
+        assert result.returncode == 0
+        record = json.loads((output / 'model_events.jsonl').read_text())
+        assert record['credential_present'] is True
+        if name == 'qwen':
+            assert all(record['environment'][key] == '' for key in proxy_keys)
+            assert record['environment']['NO_PROXY'] == record['environment']['no_proxy'] == '*'
+        else:
+            assert record['environment'] == before
+    assert {key: os.environ[key] for key in before} == before
 
 
 @pytest.mark.parametrize('name', list(SPECS))
@@ -263,6 +299,11 @@ def test_actual_codex_sends_low_and_four_rgb_then_handles_failure_feedback(name,
     seed = 7819
     monkeypatch.setenv(SPECS[name].env_key, 'dummy-protocol-test-key')
     monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
+    if name == 'qwen':
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+            monkeypatch.setenv(key, 'http://127.0.0.1:1')
+        monkeypatch.setenv('NO_PROXY', '')
+        monkeypatch.setenv('no_proxy', '')
     with fake_responses(seed) as (url, state):
         config = tmp_path / 'provider.toml'
         config.write_text('base_url=' + json.dumps(url) + '\n')
@@ -276,6 +317,15 @@ def test_actual_codex_sends_low_and_four_rgb_then_handles_failure_feedback(name,
     # actions. The wire fixture issues one call per fresh observation.
     assert all((p.get('reasoning') or {}).get('effort') == 'low' for p in state['payloads'])
     assert all(p['model'] == SPECS[name].model for p in state['payloads'])
+    for payload in state['payloads']:
+        functions = [child for tool in payload['tools']
+                     for child in (tool.get('tools', []) if tool.get('type') == 'namespace' else [tool])]
+        act = next(tool for tool in functions if tool.get('name', '').rsplit('__', 1)[-1] == 'act')
+        properties = act['parameters']['properties']
+        target, null = properties['target']['anyOf']
+        assert target['type'] == 'object' and null['type'] == 'null'
+        assert target['properties']['point']['items']['type'] == 'number'
+        assert [branch['type'] for branch in properties['wait_seconds']['anyOf']] == ['number', 'null']
     assert not any(t.get('name', '').endswith('__observe') for p in state['payloads'] for t in p['tools'])
     for path in (tmp_path / 'probe').rglob('*.json*'):
         assert 'dummy-protocol-test-key' not in path.read_text(), str(path)
@@ -448,6 +498,23 @@ def test_probe_request_pacing_retains_the_request_budget(tmp_path, monkeypatch):
     statuses = [json.loads(line)['http_status']
                 for line in (tmp_path / 'probe_http.jsonl').read_text().splitlines()]
     assert statuses == [200, 200]
+
+
+def test_direct_probe_relay_ignores_inherited_proxy(tmp_path, monkeypatch):
+    from urllib.request import ProxyHandler, Request, build_opener
+    from manipulation_agent.providers.probe_transport import relay
+    monkeypatch.setenv('http_proxy', 'http://127.0.0.1:1')
+    monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
+    monkeypatch.setenv('NO_PROXY', '')
+    monkeypatch.setenv('no_proxy', '')
+    payload = json.dumps({'model': 'fixture', 'input': [], 'tools': []}).encode()
+    with fake_responses(1) as (upstream, seen):
+        with relay(upstream, tmp_path, direct=True) as (url, state):
+            with build_opener(ProxyHandler({})).open(Request(url + '/responses', payload), timeout=5) as response:
+                assert response.status == 200
+                response.read()
+    assert len(seen['payloads']) == 1
+    assert os.environ['http_proxy'] == 'http://127.0.0.1:1'
 
 
 @pytest.mark.parametrize('interval', [-1, float('nan'), float('inf')])

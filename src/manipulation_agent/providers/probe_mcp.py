@@ -13,6 +13,7 @@ import zlib
 
 from ..contracts import validate, SkillError
 from ..records import now, write_json
+from ..mcp_schema import schema_for_mcp
 from ..tools import tool_specs
 
 VIEWS = ('front', 'back', 'left', 'right')
@@ -42,7 +43,9 @@ class ProbeEpisode:
         self.revision = self.calls = 0
         self.initialized = self.closed = False
         self.feedback_token = secrets.token_hex(8)
-        self.catalog = {t['name']: t for t in tool_specs('minimal')}
+        self.validation_catalog = {t['name']: t for t in tool_specs('minimal')}
+        self.catalog = {name: {**spec, 'inputSchema': schema_for_mcp(spec['inputSchema'])}
+                        for name, spec in self.validation_catalog.items()}
 
     def snapshot(self):
         frames, blocks = [], []
@@ -67,7 +70,7 @@ class ProbeEpisode:
             result = {'ok': False, 'error': {'code': 'unknown_tool'}}
         else:
             try:
-                validate(arguments, self.catalog[name]['inputSchema'])
+                validate(arguments, self.validation_catalog[name]['inputSchema'])
                 result = self.dispatch(name, arguments)
             except (SkillError, ValueError, TypeError):
                 result = {'ok': False, 'error': {'code': 'invalid_arguments'}}

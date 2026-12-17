@@ -11,6 +11,7 @@ import time
 import uuid
 
 from ...clients.events import successful_finish_event
+from ...mcp_schema import schema_for_mcp
 from ...records import now, write_json, source_version
 from ...training.artifacts import fingerprint, model_manifest
 from ...sft.common import ConversionError, file_hash
@@ -58,8 +59,8 @@ async def run(request, output, backend):
             await session.initialize()
             found = await session.list_tools()
             catalog = [tool.model_dump(by_alias=True, exclude_none=True) for tool in found.tools]
-            wanted = {t['name']: (t['description'], t['inputSchema']) for t in request['tools']}
-            actual = {t['name']: (t.get('description', ''), t['inputSchema']) for t in catalog}
+            wanted = {t['name']: (t['description'], schema_for_mcp(t['inputSchema'])) for t in request['tools']}
+            actual = {t['name']: (t.get('description', ''), schema_for_mcp(t['inputSchema'])) for t in catalog}
             if wanted != actual:
                 raise RuntimeError('Live MCP catalog differs from the original controller catalog')
             write_json(output / 'qwen_inputs.json', {'instructions': system,

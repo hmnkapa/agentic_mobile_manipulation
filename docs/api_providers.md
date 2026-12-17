@@ -28,10 +28,22 @@ Official references: [Kimi Responses/Codex](https://platform.kimi.com/docs/guide
 
 The sibling modules `manipulation_agent.providers.openai`, `.kimi`, and `.qwen`
 declare immutable `ProviderSpec` values. The common resolver returns a
-`ResolvedProvider`; the Codex adapter consumes it without vendor branches.
+`ResolvedProvider`; the Codex adapter consumes its protocol settings.
 Run-local model catalogs declare image input, context and reasoning capabilities.
 Summary requests are disabled for Kimi/Qwen, with provider-returned events still
 preserved. These providers use local compaction. MCP RGB stays in the native handler.
+
+Hosted Qwen connections are direct. The Qwen Codex client clears inherited
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lowercase forms, and sets both
+`NO_PROXY` and `no_proxy` to `*` in its own environment. Same-session recovery
+retains this environment, and the Qwen diagnostic relay also bypasses proxies.
+The launching shell and other providers keep their existing proxy settings.
+
+MCP advertises nullable arguments with equivalent `anyOf` branches. On the Qwen
+Responses endpoint, JSON Schema `type` arrays produce quoted integers, numbers
+and target objects. The interface conversion preserves the execution contracts;
+the harness still rejects strings, booleans and out-of-range arguments. Preflight
+accepts both equivalent spellings so prepared episodes remain compatible.
 
 The three tracked examples are `configs/providers/openai.toml`, `kimi.toml`,
 and `qwen.toml`. Only these nonsecret fields are accepted:

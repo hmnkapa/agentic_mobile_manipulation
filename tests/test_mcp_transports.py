@@ -21,6 +21,7 @@ import unittest
 import urllib.request
 
 from manipulation_agent.mcp_server import loopback_host
+from manipulation_agent.mcp_schema import schema_for_mcp
 from manipulation_agent.tools import tool_specs
 
 HAS_MCP = importlib.util.find_spec('mcp') is not None
@@ -139,7 +140,7 @@ class MCPTransports(unittest.IsolatedAsyncioTestCase):
         async with self.client(transport) as session:
             listed = await session.list_tools()
             self.assertEqual({t.name: t.inputSchema for t in listed.tools},
-                             {t['name']: t['inputSchema'] for t in tool_specs('skills')})
+                             {t['name']: schema_for_mcp(t['inputSchema']) for t in tool_specs('skills')})
             self.assertEqual({t.name for t in listed.tools},
                              {'initialize', 'look', 'act', 'finish', 'list_skills', 'read_skill', 'task_notes'})
             observe_spec = next(t for t in listed.tools if t.name == 'initialize')
@@ -153,6 +154,10 @@ class MCPTransports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(observation['observation']['capture']['capture_id'], 'mock-capture-1')
             again = self.result(await session.call_tool('initialize', {}))
             self.assertEqual(again['observation'], observation['observation'])
+            note_args = {'operation': 'write', 'content': 'Toggle the visible RGB target.', 'expected_version': 0}
+            bad_notes = self.result(await session.call_tool('task_notes', {**note_args, 'expected_version': '0'}))
+            self.assertEqual(bad_notes['error']['code'], 'invalid_arguments')
+            self.assertTrue(self.result(await session.call_tool('task_notes', note_args))['ok'])
             target = {'image_ref': observation['observation']['images'][0]['image_ref'], 'point': [.5, .5]}
             args = {'primitive': 'toggle_on', 'target': target, 'revision': 0}
             # Owner-thread validation must see booleans/strings/extras unchanged.
@@ -160,8 +165,8 @@ class MCPTransports(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.result(bad)['error']['code'], 'invalid_arguments')
             bad_extra = await session.call_tool('initialize', {'unexpected': 'preserve me'})
             self.assertEqual(self.result(bad_extra)['error']['code'], 'invalid_arguments')
-            # Archived clients can omit nullable options; exact advertised schema
-            # is still unchanged and the harness owns compatibility defaults.
+            # Archived clients can omit nullable options; the harness owns
+            # compatibility defaults and still validates the original types.
             acted = await session.call_tool('act', args)
             action = self.result(acted)
             self.assertTrue(action['ok'])

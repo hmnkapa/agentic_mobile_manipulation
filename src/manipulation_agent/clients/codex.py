@@ -105,6 +105,14 @@ class CodexAdapter(ClientAdapter):
         for key, value in server.items():
             command += ["-c", f"mcp_servers.manipulation.{key}=" + json.dumps(value)]
         command += ["-"]
-        return PreparedProject(command, None, config.prompt, native_sessions=native_sessions,
+        env_overlay = {}
+        if provider and provider.id == 'qwen':
+            # Hosted Qwen must connect directly even when the launching shell
+            # exports a proxy. Keep the policy local to this model process;
+            # prepare_resume carries the same overlay into every continuation.
+            env_overlay = {key: '' for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                                               'http_proxy', 'https_proxy', 'all_proxy')}
+            env_overlay.update(NO_PROXY='*', no_proxy='*')
+        return PreparedProject(command, None, config.prompt, env_overlay=env_overlay, native_sessions=native_sessions,
                                client_storage=storage, mcp_prefix=prefix,
                                provider=provider.public_record() if provider else None)

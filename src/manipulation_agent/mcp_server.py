@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 from .bridge import rpc
 from .deadline import tool_wait_seconds
+from .mcp_schema import schema_for_mcp
 
 
 def fetch(url):
@@ -37,13 +38,15 @@ def loopback_host(value):
 
 
 async def create_server(url: str, *, host='127.0.0.1', port=29431):
-    """Freeze the bridge catalog and register it without changing its schemas.
+    """Freeze the bridge catalog with equivalent, model-compatible schemas.
 
     SDK Tool/FuncMetadata support schemas from external catalogs. The permissive
     argument carrier intentionally preserves JSON types and unknown fields so
     the owner-thread harness can reject them and record the original request.
     It also preserves the existing nullable-default compatibility for old act
     clients; generating a Pydantic signature here would coerce or drop inputs.
+    Only the schema spelling changes: nullable unions use anyOf so Responses
+    providers retain the actual JSON argument types.
     """
     from mcp import types
     from mcp.server.fastmcp import FastMCP
@@ -93,7 +96,7 @@ async def create_server(url: str, *, host='127.0.0.1', port=29431):
 
     registered = [Tool(
         fn=wrap(spec['name']), name=spec['name'], description=spec.get('description', ''),
-        parameters=deepcopy(spec['inputSchema']), is_async=True,
+        parameters=schema_for_mcp(spec['inputSchema']), is_async=True,
         fn_metadata=FuncMetadata(arg_model=BridgeArguments),
         annotations=types.ToolAnnotations(**spec['annotations']) if spec.get('annotations') else None,
         meta=deepcopy(spec.get('_meta')),
