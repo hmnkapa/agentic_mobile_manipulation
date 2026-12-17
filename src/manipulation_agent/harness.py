@@ -41,10 +41,14 @@ class Harness:
         if (deadline is None and clock is None) or getattr(self,'_clock_recorded',False):return
         timing={'episode_deadline_unix':deadline}
         if clock:
+            if getattr(self, 'episode_limits', None) is not None and clock.get('budget_policy') != 'configured_limits':
+                raise ValueError('Controller and simulator configured episode policies differ')
             if clock.get('budget_policy')=='agent_steps' and clock['max_agent_steps']!=getattr(self,'agent_step_limit',None):
                 raise ValueError('Controller and simulator agent-step limits differ')
             if clock.get('budget_policy')=='unbounded' and not getattr(self,'unbounded_episode',False):
                 raise ValueError('Controller and simulator unbounded policies differ')
+            if clock.get('budget_policy') == 'configured_limits' and clock['episode_limits'] != getattr(self, 'episode_limits', None):
+                raise ValueError('Controller and simulator configured episode limits differ')
             # Existing observation-job deadlines and wall-time diagnostics share
             # the execution origin too; simulator construction is excluded.
             self.started=time.monotonic()-max(0,time.time()-clock['execution_started_at_unix'])
@@ -59,8 +63,10 @@ class Harness:
     def start_standalone_clock(self):
         if not self.deadline.managed:
             self.started=time.monotonic()
-            self.deadline.arm_local(self.budget.wall_seconds,max_agent_steps=getattr(self,'agent_step_limit',None),
-                                    unbounded=getattr(self,'unbounded_episode',False))
+            limits = getattr(self, 'episode_limits', None)
+            self.deadline.arm_local(self.budget.wall_seconds,
+                                    max_agent_steps=None if limits is not None else getattr(self,'agent_step_limit',None),
+                                    unbounded=getattr(self,'unbounded_episode',False), episode_limits=limits)
         self.sync_execution_clock()
 
     def call(self, name: str, arguments: dict, request_id: str, *, origin='controller') -> dict:
@@ -215,12 +221,18 @@ class Harness:
                   "evaluation_finished_after_deadline": self.deadline.unix is not None and evaluation_finished_at >= self.deadline.unix}
         if getattr(self.backend, 'diagnostic_write_failures', None):
             result['diagnostic_write_failures'] = self.backend.diagnostic_write_failures
-        if getattr(self,'agent_step_limit',None) is not None or getattr(self,'unbounded_episode',False):
+        if getattr(self,'agent_step_limit',None) is not None or getattr(self,'unbounded_episode',False) or getattr(self,'episode_limits',None) is not None:
             exhausted=self.agent_step_limit is not None and self.agent_steps>=self.agent_step_limit
             result.update(agent_steps=self.agent_steps,max_agent_steps=self.agent_step_limit,
                           agent_step_budget_exhausted=exhausted)
             if exhausted and not task_success:
                 result['termination_reason']='agent_step_budget_exhausted'
+        if getattr(self, 'episode_limits', None) is not None:
+            sim_limit = self.episode_limits['max_sim_steps']
+            exhausted = sim_limit is not None and self.backend.steps >= sim_limit
+            result.update(episode_limits=self.episode_limits, sim_step_budget_exhausted=exhausted)
+            if exhausted and not task_success:
+                result['termination_reason'] = 'sim_step_budget_exhausted'
         if expired:
             result.update(timeout=True, episode_outcome='timeout', termination_reason='episode_deadline_exceeded',
                           episode_deadline_unix=self.deadline.unix)

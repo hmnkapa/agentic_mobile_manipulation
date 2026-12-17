@@ -120,6 +120,8 @@ def serve(harness, port: int) -> None:
                     break
             elif harness.deadline.expired:
                 harness.call('finish', {'outcome':'aborted','reason':'Episode wall-clock deadline exhausted'}, 'episode-deadline-finish', origin='supervisor')
+            elif hasattr(harness, 'episode_budget_closure_due') and harness.episode_budget_closure_due():
+                harness.call('finish', {'outcome':'aborted','reason':'Configured episode budget exhausted; controller did not finish during closure grace'}, 'episode-budget-finish', origin='supervisor')
             elif hasattr(harness,'agent_step_closure_due') and harness.agent_step_closure_due():
                 harness.call('finish', {'outcome':'aborted','reason':'Agent step budget exhausted; controller did not finish during closure grace'}, 'agent-step-budget-finish', origin='supervisor')
             elif harness.budget.wall_seconds is not None and not harness.deadline.managed and time.monotonic() - harness.started > harness.budget.wall_seconds:

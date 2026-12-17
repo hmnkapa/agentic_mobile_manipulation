@@ -272,6 +272,15 @@ def render_dashboard(progress):
     elif protocol.get('episode_budget_policy')=='unbounded':
         page=page.replace('模型通过 9 个 MCP tools 和 4 个可读取 skills 操作当前理想执行器。每项上限 80 次动作、20,000 控制步、模型 30 分钟。',
             '后续新启动任务不设动作数、回合控制步或执行时间上限；继续记录每次act/look。此前已启动任务保留原配置，逐项记录。初始化与结束归档单独监控。')
+    elif protocol.get('episode_budget_policy') == 'configured_limits':
+        limits = protocol['episode_limits']
+        text = '每项显式预算：' + '，'.join(
+            label + ('不限' if limits.get(key) is None else str(limits[key]) + unit)
+            for key, label, unit in [('max_agent_steps', 'act/look 请求 ', ' 次'),
+                                     ('max_sim_steps', '仿真控制步 ', ' 步'),
+                                     ('timeout_seconds', '执行时长 ', ' 秒')])
+        page=page.replace('模型通过 9 个 MCP tools 和 4 个可读取 skills 操作当前理想执行器。每项上限 80 次动作、20,000 控制步、模型 30 分钟。',
+            text + '。任一预算耗尽即停止动作；初始化与结束归档单独监控。')
     total = s['total']
     official=sum(r['instruction_source']=='official_gallery' for r in progress['tasks'])
     page=page.replace('50 项使用官方原文，50 项按静态 BDDL 目标补写',f'{official} 项使用官方原文，{total-official} 项按静态 BDDL 目标补写')
@@ -790,7 +799,7 @@ class Batch:
 
     def capture_result(self, row, remote_run):
         """Fetch the compact immutable outcome before potentially large media IO."""
-        keys=('task_success','actions','agent_steps','max_agent_steps','agent_step_budget_exhausted','tool_calls','sim_steps','agent_outcome','finish_reason','failure','termination_reason',
+        keys=('task_success','actions','agent_steps','max_agent_steps','agent_step_budget_exhausted','sim_step_budget_exhausted','episode_limits','tool_calls','sim_steps','agent_outcome','finish_reason','failure','termination_reason',
               'source','backend','execution_finished_at_unix','deadline_expired_at_finish',
               'evaluation_finished_at_unix','evaluation_finished_after_deadline','episode_deadline_unix','execution_started_at_unix','episode_outcome')
         code=("import json; from pathlib import Path; p=Path("+repr(str(remote_run/'run.json'))+
@@ -837,6 +846,10 @@ class Batch:
         if policy in {'agent_steps','unbounded'}:seconds=None
         options=(',max_agent_steps='+repr((row or {}).get('max_agent_steps',manifest.get('max_agent_steps')))
                  if policy=='agent_steps' else ',unbounded=True' if policy=='unbounded' else '')
+        if policy == 'configured_limits':
+            limits = (row or {}).get('episode_limits', manifest.get('episode_limits'))
+            seconds = limits['timeout_seconds']
+            options = ',episode_limits=' + repr(limits)
         code=('import json; from manipulation_agent.deadline import write_execution_clock; '
               'print(json.dumps(write_execution_clock('+repr(str(path))+','+repr(seconds)+options+')))')
         remote=shlex.join(['env','PYTHONPATH='+str(runtime/'src'),self.c['sim_python'],'-c',code])
@@ -863,14 +876,15 @@ class Batch:
                                                     'path':str(path)})
         deadline=metadata.get('episode_deadline_unix')
         started=metadata.get('execution_started_at_unix')
-        policy=(metadata.get('execution_clock') or {}).get('budget_policy')
-        no_wall=policy in {'agent_steps','unbounded'}
+        clock = metadata.get('execution_clock') or {}
+        policy=clock.get('budget_policy')
+        no_wall=policy in {'agent_steps','unbounded'} or (policy == 'configured_limits' and clock.get('execution_budget_seconds') is None)
         if isinstance(started,(int,float)) and (isinstance(deadline,(int,float)) or no_wall):
             if row.get('execution_started_at_unix')!=started or row.get('episode_deadline_unix')!=deadline:
                 self.update(row,execution_started_at_unix=started,episode_deadline_unix=deadline,
                             execution_budget_seconds=metadata.get('execution_budget_seconds',row.get('episode_timeout_seconds')),
                             deadline_origin='model_start_after_mcp_handshake',
-                            budget_basis=policy if no_wall else 'model_execution_excludes_initialization',stage='policy_running')
+                            budget_basis=policy if no_wall or policy == 'configured_limits' else 'model_execution_excludes_initialization',stage='policy_running')
                 self.worker_state('running',run_id=row['run_id'],deadline_unix=deadline)
         return metadata
 
@@ -1049,6 +1063,8 @@ class Batch:
             # armed after MCP handshake, with no duration in step-only mode.
             seconds=(None if self.manifest.get('episode_budget_policy') in {'agent_steps','unbounded'} else
                      self._config.get('episode_timeout_seconds',self.manifest.get('model_timeout_seconds',1800)))
+            if self.manifest.get('episode_budget_policy') == 'configured_limits':
+                seconds = self.manifest['episode_limits']['timeout_seconds']
             startup_seconds=self._config.get('startup_timeout_seconds',1800)
             started=time.time();startup_deadline=started+startup_seconds
             clock_path=remote_run/'execution_clock.json'
@@ -1094,9 +1110,10 @@ class Batch:
                         startup_deadline_unix=startup_deadline,startup_timeout_seconds=startup_seconds,
                         startup_watchdog_policy=STARTUP_POLICY,
                         execution_clock_path=str(clock_path),deadline_origin='model_start_after_mcp_handshake',
-                        budget_basis=self.manifest.get('episode_budget_policy') if self.manifest.get('episode_budget_policy') in {'agent_steps','unbounded'} else 'model_execution_excludes_initialization',
+                        budget_basis=self.manifest.get('episode_budget_policy') if self.manifest.get('episode_budget_policy') in {'agent_steps','unbounded','configured_limits'} else 'model_execution_excludes_initialization',
                         episode_budget_policy=self.manifest.get('episode_budget_policy'),
                         max_agent_steps=self.manifest.get('max_agent_steps'),
+                        episode_limits=self.manifest.get('episode_limits'),
                         episode_timeout_seconds=seconds,
                         cleanup_grace_seconds=grace,port=port,simulator_interpreter=self.c['sim_python'],
                         source=getattr(self,'source_info',None) or source_version())
@@ -1247,7 +1264,8 @@ class Batch:
             self.update(row,episode_outcome=None,outcome_provisional=False,termination_reason=None)
         self.update(row,**{key:run[key] for key in ('execution_finished_at_unix','deadline_expired_at_finish',
             'evaluation_finished_at_unix','evaluation_finished_after_deadline','episode_deadline_unix','execution_started_at_unix',
-            'agent_steps','max_agent_steps','agent_step_budget_exhausted','termination_reason') if key in run})
+            'agent_steps','max_agent_steps','agent_step_budget_exhausted','sim_step_budget_exhausted',
+            'episode_limits','termination_reason') if key in run})
         if run.get('deadline_expired_at_finish') is True or run.get('episode_outcome')=='timeout':
             self.update(row,episode_timed_out=True)
         if run.get('failure') and run.get('task_success') is None:
@@ -1454,7 +1472,7 @@ class Batch:
             'api_provider','model_provider','model','model_reasoning_effort',
             'original_instruction','original_instruction_source','original_instruction_sha256',
             'instruction_correction','task_instructions_changed','episode_budget_policy',
-            'max_agent_steps','custom_task_spec'}
+            'max_agent_steps','episode_limits','custom_task_spec'}
         with self.lock:
             old={**row,'status':'failed','task_success':None,'failure_kind':'infrastructure_resource_admission',
                  'resource_rejected_checks':failed,'archive_status':'not_applicable_before_simulator_start',

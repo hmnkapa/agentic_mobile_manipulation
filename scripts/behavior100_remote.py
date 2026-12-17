@@ -333,6 +333,8 @@ def main():
         args+=['--max-agent-steps',str(manifest['max_agent_steps'])]
     elif manifest.get('episode_budget_policy')=='unbounded':
         args+=['--unbounded-episode']
+    elif manifest.get('episode_budget_policy') == 'configured_limits':
+        args += ['--episode-limits-json', json.dumps(manifest['episode_limits'], allow_nan=False)]
     os.execv(sys.executable,args)
 
 

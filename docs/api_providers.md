@@ -151,7 +151,123 @@ PYTHONPATH=src python scripts/run_behavior100.py --config /external/new-batch/co
 New manifests record `api_provider`, exact `model`, `model_reasoning_effort`,
 `controller_client=codex_cli`, and `episode_budget_policy=unbounded`. No action,
 physics-step or episode wall cutoff is imposed. Startup and cleanup watchdogs
-remain separate. API batch preflight rejects other controllers or bounded policies.
+remain separate. API batch preflight rejects other controllers and requires an
+explicit `unbounded` or `configured_limits` policy.
+
+### Shared launcher: edit the shell configuration, then run
+
+The local preset writes simulator episodes to `simulator_run_root` separately
+from the installed, read-only `data_root`. Simulator output, supervisor spool,
+temporary files and private Codex sessions/state are stored on NAS. The
+`BEHAVIOR_SIMULATOR_RUN_ROOT` and `BEHAVIOR_SPOOL_ROOT` variables override the
+two output roots. Existing local output paths remain compatibility symlinks.
+Quota preflight checks the configured write mounts when a run root is explicit;
+it does not apply an input-only `/home` quota to NAS evidence output.
+
+On the prepared `ZJU3DV-V02` host, `scripts/run_behavior100_kimi.sh` generates a
+new batch for **Kimi, Qwen or GPT**. Its historical filename remains the entrypoint
+for all three providers. All editable defaults live in the opening `CONFIG=(...)`
+block; `launch_behavior100_api.py` validates, freezes and launches the configuration.
+No runner JSON, provider TOML or budget JSON needs to be maintained by hand.
+
+Edit these entries inside the existing `CONFIG` block, keeping the other entries:
+
+```bash
+[api_provider]="gpt"          # kimi | qwen | gpt (openai is also accepted)
+[model]=""                    # empty selects that provider's preset
+[reasoning_effort]="low"
+[runner_config]=""            # empty creates a new batch; a path resumes frozen settings
+[gpu]="0,1"                  # shared queue, one worker per card; 0 or 1 selects one card
+[runner.max_active_workers]="2"
+[runner.adaptive_host_slot_count]="2"
+[task_limit]="all"            # positive integer or all
+[max_agent_steps]="50"        # empty means unlimited
+[max_sim_steps]="20000"       # empty means unlimited
+[episode_timeout_seconds]="1800"  # empty means unlimited
+```
+
+Then start from any working directory:
+
+```bash
+bash /home/liqi/agentic_mobile_manipulation/scripts/run_behavior100_kimi.sh
+```
+
+| `api_provider` | Preset model | Credential variable |
+| --- | --- | --- |
+| `kimi` | `kimi-k3.1-pro` | `KIMI_API_KEY` |
+| `qwen` | `qwen4-max-preview` | `QWEN_API_KEY` |
+| `gpt` / `openai` | `gpt-6.1-sol` | `OPENAI_API_KEY` |
+
+The same top block contains each provider's model/endpoint/key-name preset,
+optional selected-model and endpoint overrides, API retry settings, the external
+credential-file path, runtime paths, pinned catalog hash, GPU UUIDs, memory
+admission, startup/cleanup watchdogs and publication settings. Qwen selects the
+hosted API, not local inference. Exact model and reasoning capabilities are checked
+against the shared provider definitions; unsupported selections fail explicitly.
+
+Put the selected key in the external `env_file` (default
+`~/.config/agentic_mobile_manipulation/api-keys.env`) or export its variable before
+launching. Keep real credentials out of the shell file and Git. The current
+editable settings resume the local Qwen4-Max-Preview / low batch with its existing
+50-attempt budget. New-batch GPU defaults select both cards, with two execution
+slots and two host slots. Leave all episode limits empty for unbounded execution.
+
+For a new batch, `[gpu]="0,1"` (or `--gpu 0,1`) creates workers for GPU 0 and GPU 1
+inside one supervisor. Available workers take different pending tasks from the
+same queue; a worker can take the next task as soon as its previous episode is
+cleaned up and archive backpressure permits. Tasks are not divided into fixed
+per-card lists. Each worker has its pinned GPU UUID, independent simulator appdata
+and temporary directories, and bridge port `base_port + gpu` (61440 and 61441 with
+the current port setting). Shared GPU leases and host memory admission still apply.
+Use `[gpu]="0"` / `[gpu]="1"`, or `--gpu 0` / `--gpu 1`, to select one card.
+`task_limit` and `--limit` count pending tasks across the whole shared queue.
+
+Live terminal status is enabled by default with `[console_progress]="true"`.
+The original shell command prints resource waits, initialization stages, model
+calls, action feedback and independent results, with waiting heartbeats about
+every 30 seconds. Set this entry to `false` to disable the display. Detailed
+evidence files are preserved in either mode, and the switch applies to both new
+batches and resumed batches.
+
+Limits are independently optional; exhausting any configured limit stops further
+actions. Leave all three budget entries empty for the existing unbounded mode.
+Set `[dry_run]="true"` in `CONFIG`, or append `--dry-run`, to inspect settings without
+creating files, loading credentials, calling an API or starting a simulator.
+
+`max_agent_steps` counts each new `act`/`look` attempt, including failed requests.
+Request-ID replays, initialization, skill reads, task notes and finish are free.
+`max_sim_steps` counts the existing `sim_steps` / `env.step` control-step counter;
+volume-sampler internal physics ticks are separate. The adapter checks this limit
+before each environment step. `episode_timeout_seconds` may be fractional and
+begins after simulator readiness and the MCP handshake, immediately before the
+model starts. No legacy action, tool-call or per-action step cap is added. Action
+or simulation-step exhaustion returns the final RGB and allows a separate
+120-second finish grace; wall-time expiry can close immediately. Independent
+evaluation still runs, and its task-success result is recorded separately from
+budget exhaustion and controller closure.
+
+The effective limits are frozen in the new manifest as `episode_limits` under
+`episode_budget_policy=configured_limits`. An empty `batch_dir` creates a unique
+output directory; a manually supplied directory must be new and outside the
+checkout. To continue a batch, set the top `runner_config` entry to its printed
+`runner.json` path. The batch's frozen provider, model, GPU workers and budgets then take
+precedence over new-batch entries in the shell; `task_limit` still selects how many
+pending tasks to run. Existing records and settings are preserved.
+
+The current local batch uses `runner_nas_actlook50_all_dual_gpu.json`, a separate
+revision of `runner_nas_actlook50_all.json` in the same batch directory. It adds
+GPU 1, sets both execution and adaptive host slot limits to two, and supplies
+separate per-worker appdata and temporary paths. The batch, checkpoint, completed
+attempts, provider, model and budget stay the same. The original runner remains
+available; the revision and its validation are recorded in the batch journal and
+`configuration_revisions`. An existing supervisor reads its configuration at
+startup, so the updated script selects this revision on its next launch.
+
+Previous command-line flags remain optional overrides (`--help` lists them).
+Explicit new-batch CLI overrides cannot accompany `--config`. The legacy
+`--budget-config` JSON input still accepts `max_agent_steps`, `max_sim_steps`,
+and `timeout_seconds`; nonempty shell/CLI budget entries take precedence over
+that file. `--limit` counts tasks, not actions, and is mutually exclusive with `--all`.
 
 Worker configuration accepts a global/per-worker `provider_config` path,
 `model_provider_gateway`, and `isolate_client_storage`. Model and effort stay

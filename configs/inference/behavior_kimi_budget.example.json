@@ -1,0 +1,5 @@
+{
+  "max_agent_steps": 50,
+  "max_sim_steps": 20000,
+  "timeout_seconds": 1800
+}

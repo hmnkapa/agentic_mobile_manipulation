@@ -6,7 +6,8 @@ from pathlib import Path
 import signal
 import traceback
 from .contracts import Budget
-from .deadline import EpisodeDeadline
+from .deadline import DEADLINE_STEP_SENTINEL, EpisodeDeadline
+from .episode_limits import validate_episode_limits
 from .records import Recorder
 from .vision_harness import VisionHarness
 from . import bridge
@@ -39,6 +40,7 @@ def main():
                    help='Count act/look attempts; disables episode wall-time and legacy physics/call limits')
     p.add_argument('--unbounded-episode',action='store_true',
                    help='Record action counts without an episode action, physics-step or wall-time cutoff')
+    p.add_argument('--episode-limits-json', help='Explicit configured episode limits as a JSON object; omitted fields are unbounded')
     p.add_argument('--wall-seconds',type=float,default=1800,
                    help='Policy execution budget after bridge readiness (default: 1800 seconds)')
     p.add_argument('--model-max-turns', type=int, default=100, help='Native Responses loop only')
@@ -46,6 +48,15 @@ def main():
     p.add_argument('--image-history-captures', type=int, default=0,
                    help='Native loop: keep the latest N RGB captures in requests; zero preserves all. Raw records are retained.')
     a=p.parse_args()
+    episode_limits = None
+    if a.episode_limits_json is not None:
+        if a.unbounded_episode or a.max_agent_steps is not None:
+            p.error('--episode-limits-json conflicts with other episode budget policies')
+        try:
+            episode_limits = validate_episode_limits(json.loads(a.episode_limits_json))
+        except ValueError as exc:
+            p.error(str(exc))
+        a.wall_seconds = episode_limits['timeout_seconds']
     if a.max_agent_steps is not None:
         if a.max_agent_steps<=0:p.error('--max-agent-steps must be positive')
         a.wall_seconds=None
@@ -77,19 +88,21 @@ def main():
     recorder=Recorder(a.output,config);backend=None;harness=None
     try:
         deadline.check()
+        backend_max_steps = DEADLINE_STEP_SENTINEL if episode_limits is not None else a.max_sim_steps
         if a.custom_task:
             if a.backend!='omnigibson':raise ValueError('Custom task trials require the real simulator')
             from .executors.custom_task import CustomTaskBackend
-            backend=CustomTaskBackend(a.custom_task,a.output,max_steps=a.max_sim_steps,
+            backend=CustomTaskBackend(a.custom_task,a.output,max_steps=backend_max_steps,
                                       inside_placement=a.inside_placement,record_video=a.record_video)
         else:
-            backend=MockRGBBackend(a.output) if a.backend=='mock' else RGBBackend(a.task,a.instance,a.output,seed=a.seed,max_steps=a.max_sim_steps,inside_placement=a.inside_placement,record_video=a.record_video)
+            backend=MockRGBBackend(a.output) if a.backend=='mock' else RGBBackend(a.task,a.instance,a.output,seed=a.seed,max_steps=backend_max_steps,inside_placement=a.inside_placement,record_video=a.record_video)
         backend.deadline=deadline
         with startup_stage(a.output, 'first_observation_and_harness'):
             harness=VisionHarness(backend,recorder,Budget(max_actions=a.max_actions,max_sim_steps=a.max_sim_steps,
                                                           wall_seconds=a.wall_seconds),profile=a.agent_profile,
                                   agent_step_limit=a.max_agent_steps,goal_skill=a.goal_skill,
-                                  require_task_notes=a.require_task_notes,unbounded_episode=a.unbounded_episode)
+                                  require_task_notes=a.require_task_notes,unbounded_episode=a.unbounded_episode,
+                                  episode_limits=episode_limits)
         if policy:
             harness.start_standalone_clock()
             policy.run(harness,a.instruction,image_history_captures=a.image_history_captures)

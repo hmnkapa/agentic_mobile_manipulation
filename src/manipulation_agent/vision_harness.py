@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict
 from .contracts import Budget, SkillError, validate
 from .deadline import DEADLINE_STEP_SENTINEL, FINISH_GRACE_SECONDS, EpisodeDeadline
+from .episode_limits import validate_episode_limits
 from .harness import Harness as LegacyPlanHelpers
 from .observations.boundary import public_observation, public_execution_error
 from .records import write_json
@@ -18,21 +19,31 @@ from .task_notes import TaskNotes
 
 class VisionHarness:
     def __init__(self, backend, recorder, budget=Budget(), *, profile='skills', agent_step_limit=None,
-                 goal_skill='hierarchical', require_task_notes=False, unbounded_episode=False):
+                 goal_skill='hierarchical', require_task_notes=False, unbounded_episode=False, episode_limits=None):
         if goal_skill not in {'hierarchical','none'}: raise ValueError('Unknown goal skill mode')
         if require_task_notes and profile not in {'skills','workflow'}:
             raise ValueError('Task notes require skills or workflow profile')
         self.goal_skill=goal_skill;self.require_task_notes=require_task_notes
         self.task_notes=TaskNotes(recorder.output)
+        self.episode_limits = validate_episode_limits(episode_limits) if episode_limits is not None else None
+        if self.episode_limits is not None:
+            if unbounded_episode or agent_step_limit is not None:
+                raise ValueError('Configured episode limits conflict with other budget policies')
+            if budget.wall_seconds != self.episode_limits['timeout_seconds']:
+                raise ValueError('Budget wall_seconds differs from configured episode limits')
+            agent_step_limit = self.episode_limits['max_agent_steps']
         if agent_step_limit is not None and (type(agent_step_limit) is not int or agent_step_limit<=0):
             raise ValueError('agent_step_limit must be a positive integer')
-        if agent_step_limit is not None and budget.wall_seconds is not None:
+        if agent_step_limit is not None and budget.wall_seconds is not None and self.episode_limits is None:
             raise ValueError('Step-only episodes require wall_seconds=None')
         if unbounded_episode and (agent_step_limit is not None or budget.wall_seconds is not None):
             raise ValueError('Unbounded episodes require no action or wall-time limit')
         self.unbounded_episode=unbounded_episode
         self.agent_step_limit=agent_step_limit;self.agent_steps=0
         self.agent_steps_exhausted_at=None
+        self.episode_budget_exhausted_at = None
+        self.sim_step_limit = self.episode_limits['max_sim_steps'] if self.episode_limits is not None else None
+        backend.episode_step_limit = self.sim_step_limit
         self.backend,self.recorder,self.budget=backend,recorder,budget
         self.owner=threading.get_ident(); self.started=time.monotonic()
         self.deadline=getattr(backend,'deadline',None) or EpisodeDeadline.from_env()
@@ -41,7 +52,7 @@ class VisionHarness:
         # Only a clock supplied by the external episode supervisor replaces the
         # legacy counters; standalone / CPU callers retain their stated budgets.
         self.execution_deadline_only=self.deadline.managed
-        self.unrestricted_physics=self.execution_deadline_only or agent_step_limit is not None or unbounded_episode
+        self.unrestricted_physics=self.execution_deadline_only or agent_step_limit is not None or unbounded_episode or self.episode_limits is not None
         self.legacy_limits_active=not self.unrestricted_physics
         self._video_finalized=False
         self.revision=self.actions=self.calls=0; self.closed=False
@@ -88,6 +99,16 @@ class VisionHarness:
                 'failed_attempts_count':True,'cached_replays_count':False,
                 'episode_wall_seconds':None,'legacy_limits_active':False,
                 'managed_action_step_limit':'no_physics_step_cutoff'}
+        if self.episode_limits is not None:
+            recorder.run.update(agent_steps=0, max_agent_steps=agent_step_limit,
+                                episode_limits=self.episode_limits)
+            recorder.run['execution_limit_policy'] = {
+                'clock': 'episode_execution_excludes_initialization',
+                'episode_budget_policy': 'configured_limits', 'episode_limits': self.episode_limits,
+                'counted_tools': ['act', 'look'], 'failed_attempts_count': True,
+                'cached_replays_count': False, 'legacy_limits_active': False,
+                'sim_steps_scope': 'env.step; excludes volume-sampler internal physics ticks',
+                'finish_grace_seconds': FINISH_GRACE_SECONDS}
         write_json(recorder.output/'run.json',recorder.run)
         recorder.event('episode_started',{'observation':self.snapshot})
 
@@ -134,6 +155,10 @@ class VisionHarness:
         return (self.agent_steps_exhausted_at is not None and
                 time.monotonic()-self.agent_steps_exhausted_at>=FINISH_GRACE_SECONDS)
 
+    def episode_budget_closure_due(self):
+        return (self.episode_budget_exhausted_at is not None and
+                time.monotonic() - self.episode_budget_exhausted_at >= FINISH_GRACE_SECONDS)
+
     def call(self,name,arguments,request_id, *, origin='controller'):
         if threading.get_ident()!=self.owner: raise RuntimeError('Simulator owner thread required')
         if not isinstance(request_id,str) or not request_id or len(request_id)>200:
@@ -153,9 +178,11 @@ class VisionHarness:
         try:
             if self.closed: raise SkillError('episode_closed','The episode is closed')
             if name not in self.catalog: raise SkillError('unknown_tool','Tool is not enabled in this agent profile')
-            if (self.agent_step_limit is not None or self.unbounded_episode) and name in {'act','look'}:
+            if (self.agent_step_limit is not None or self.unbounded_episode or self.episode_limits is not None) and name in {'act','look'}:
                 if self.agent_step_limit is not None and self.agent_steps>=self.agent_step_limit:
                     raise SkillError('agent_step_budget_exhausted','No action steps remain. Review the latest RGB and call finish.')
+                if self.sim_step_limit is not None and self.backend.steps >= self.sim_step_limit:
+                    raise SkillError('sim_step_budget_exhausted', 'No simulation steps remain. Review the latest RGB and call finish.')
                 # Charge each new agent action request, even if validation or
                 # execution fails. Cached transport retries returned above.
                 self.agent_steps+=1
@@ -184,7 +211,21 @@ class VisionHarness:
         # Report the existing clock after execution/rendering, without arming,
         # extending or adding a limit. This is runtime metadata, never scene GT.
         remaining = self.deadline.remaining()
-        if self.agent_step_limit is not None and not self.closed:
+        if self.episode_limits is not None and not self.closed:
+            result['execution_budget'] = {
+                'scope': 'configured_limits', 'steps_used': self.agent_steps,
+                'steps_remaining': None if self.agent_step_limit is None else max(0, self.agent_step_limit - self.agent_steps),
+                'max_steps': self.agent_step_limit, 'counted_tools': ['act', 'look'],
+                'sim_steps_used': self.backend.steps, 'max_sim_steps': self.sim_step_limit,
+                'sim_steps_remaining': None if self.sim_step_limit is None else max(0, self.sim_step_limit - self.backend.steps),
+                'wall_time_limit_seconds': self.episode_limits['timeout_seconds'],
+                'remaining_seconds': None if remaining is None else round(remaining, 1)}
+            if ((self.agent_step_limit is not None and self.agent_steps >= self.agent_step_limit) or
+                    (self.sim_step_limit is not None and self.backend.steps >= self.sim_step_limit)):
+                if self.episode_budget_exhausted_at is None:
+                    self.episode_budget_exhausted_at = time.monotonic()
+                result['execution_budget']['message'] = 'Episode budget exhausted. Review this observation and call finish.'
+        elif self.agent_step_limit is not None and not self.closed:
             result['execution_budget']={'scope':'agent_steps','steps_used':self.agent_steps,
                 'steps_remaining':max(0,self.agent_step_limit-self.agent_steps),
                 'max_steps':self.agent_step_limit,'counted_tools':['act','look'],'wall_time_limit_seconds':None}
@@ -215,6 +256,8 @@ class VisionHarness:
     def perform(self,primitive,target,revision,*,_parent_request_id=None,**kwargs):
         self.deadline.check()
         if revision!=self.revision: raise SkillError('stale_observation','Use the latest observation revision')
+        if self.sim_step_limit is not None and self.backend.steps >= self.sim_step_limit:
+            raise SkillError('sim_step_budget_exhausted', 'Simulation step budget exhausted')
         if self.legacy_limits_active and (
                 self.actions>=self.budget.max_actions or self.backend.steps>=self.budget.max_sim_steps):
             raise SkillError('budget_exhausted','Action/step budget exhausted')
@@ -224,6 +267,8 @@ class VisionHarness:
             raise SkillError('stale_image_ref','Select a point in the latest returned image')
         self.actions+=1
         remaining=(DEADLINE_STEP_SENTINEL if self.unrestricted_physics else self.budget.max_sim_steps)-self.backend.steps
+        if self.sim_step_limit is not None:
+            remaining = self.sim_step_limit - self.backend.steps
         # A managed episode has one execution deadline. Counters remain recorded,
         # but neither episode totals nor the legacy per-action limit end it early.
         limit=remaining if self.unrestricted_physics or self.deadline.managed else min(self.budget.max_steps_per_action,remaining)

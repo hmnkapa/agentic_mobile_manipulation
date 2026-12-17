@@ -86,6 +86,54 @@ class BatchEvidenceTests(unittest.TestCase):
         runner.rows=[{'run_id':str(i),'status':'planned'} for i in range(count)]
         return runner
 
+    def test_two_gpus_share_queue_and_faster_worker_claims_next_task(self):
+        for limit in (None,3):
+            with self.subTest(limit=limit),tempfile.TemporaryDirectory() as folder:
+                workers=[{'id':f'gpu{gpu}','gpu':gpu,'ssh':['ssh','fixture']} for gpu in (0,1)]
+                runner=self.make_queue_runner(folder,workers,count=6)
+                runner._config['max_active_workers']=2
+                runner.rows[0].update(status='passed',task_success=True)
+                historical=dict(runner.rows[0])
+                runner.acquire_startup_gate=Mock(return_value=True)
+                runner.release_startup_gate=Mock()
+                runner.requeue_resource_rejection=Mock(return_value=False)
+                slow_started=threading.Event();release_slow=threading.Event();fast_next=threading.Event()
+                state_lock=threading.Lock();active=set();calls=[];peak=0;fast_count=0;errors=[]
+                def run_one(row,gpu):
+                    nonlocal peak,fast_count
+                    with state_lock:
+                        active.add(gpu);peak=max(peak,len(active));calls.append((row['run_id'],gpu))
+                        if gpu==1:fast_count+=1
+                    try:
+                        if gpu==0:
+                            slow_started.set()
+                            if not release_slow.wait(5):raise RuntimeError('Slow worker was not released')
+                        else:
+                            if not slow_started.wait(5):raise RuntimeError('Peer worker never started')
+                            if fast_count==2:fast_next.set()
+                        row.update(status='passed',task_success=True,simulator_cleanup={'status':'passed'})
+                    finally:
+                        with state_lock:active.remove(gpu)
+                runner.run_one=Mock(side_effect=run_one)
+                def run():
+                    try:runner.run(limit)
+                    except Exception as exc:errors.append(exc)
+                thread=threading.Thread(target=run)
+                thread.start()
+                try:
+                    self.assertTrue(fast_next.wait(5))
+                    self.assertFalse(release_slow.is_set())
+                finally:
+                    release_slow.set();thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(errors,[])
+                self.assertEqual(peak,2)
+                expected=runner.rows[1:] if limit is None else runner.rows[1:1+limit]
+                self.assertCountEqual([runid for runid,_ in calls],[row['run_id'] for row in expected])
+                self.assertTrue(all(row['status']=='passed' for row in expected))
+                self.assertTrue(all(row['status']=='planned' for row in runner.rows[1+len(expected):]))
+                self.assertEqual(runner.rows[0],historical)
+
     def test_episode_failures_remain_recorded_and_next_tasks_continue(self):
         failures=[{'task_success':False}, {'task_success':None},
                   {'video_validation':'failed'}, {'observation_validation':'failed'},

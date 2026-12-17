@@ -431,6 +431,9 @@ class OmniGibsonBackend:
                 "images": self._capture(), "available_skills": list(__import__("manipulation_agent.contracts", fromlist=["SKILLS"]).SKILLS)}
 
     def _step(self, action) -> None:
+        limit = getattr(self, 'episode_step_limit', None)
+        if limit is not None and self.steps >= limit:
+            raise SkillError('sim_step_budget_exhausted', 'Simulation step budget exhausted', changed=True)
         obs, reward, terminated, truncated, info = self.env.step(action)
         self.steps += 1
         for metric in self.evaluator.metrics:

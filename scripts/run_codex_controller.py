@@ -13,6 +13,7 @@ import shutil
 import signal
 import sys
 import itertools
+import math
 from dataclasses import asdict, replace
 
 from manipulation_agent.clients import ClientConfig, get_adapter
@@ -53,7 +54,7 @@ def main(argv=None, *, allow_client=False):
     p.add_argument("--mcp-command", required=not probing)
     p.add_argument("--mcp-args-json", required=not probing)
     p.add_argument("--output", type=Path, required=not probing)
-    p.add_argument('--timeout', type=int, help='Controller wall timeout; API providers and local Qwen default to unbounded (0); legacy default 900')
+    p.add_argument('--timeout', type=float, help='Controller wall timeout; API providers and local Qwen default to unbounded (0); legacy default 900')
     timing=p.add_mutually_exclusive_group()
     timing.add_argument('--deadline-unix', type=float,
                         help='Legacy absolute deadline; preserved for existing run configurations')
@@ -115,7 +116,7 @@ def main(argv=None, *, allow_client=False):
         return 0 if capability.status == 'available' else 3
     deadline=(EpisodeDeadline() if args.execution_clock_command_json is not None else
               EpisodeDeadline(args.deadline_unix) if args.deadline_unix is not None else EpisodeDeadline.from_env())
-    if args.timeout<0:p.error('--timeout must be nonnegative')
+    if not math.isfinite(args.timeout) or args.timeout<0:p.error('--timeout must be finite and nonnegative')
     if args.timeout==0:args.timeout=None
     if args.rate_limit_resumes is None:
         args.rate_limit_resumes = -1 if client == 'codex' and args.timeout is None else 0

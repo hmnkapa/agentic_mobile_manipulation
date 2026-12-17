@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from . import ProviderError, resolve_provider
+from ..episode_limits import validate_episode_limits
 
 
 def resolve_manifest_provider(manifest, worker, *, require_credentials=True):
@@ -10,8 +11,16 @@ def resolve_manifest_provider(manifest, worker, *, require_credentials=True):
         return None
     if manifest.get('controller_client', 'codex_cli') != 'codex_cli':
         raise ProviderError('invalid_configuration', 'API providers require the Codex controller')
-    if manifest.get('episode_budget_policy') != 'unbounded':
-        raise ProviderError('invalid_configuration', 'API provider batches require an explicit unbounded episode policy')
+    policy = manifest.get('episode_budget_policy')
+    if policy == 'configured_limits':
+        try:
+            limits = validate_episode_limits(manifest.get('episode_limits'))
+        except ValueError as exc:
+            raise ProviderError('invalid_configuration', str(exc)) from None
+        if manifest.get('model_timeout_seconds') != limits['timeout_seconds']:
+            raise ProviderError('invalid_configuration', 'Model timeout differs from configured episode limits')
+    elif policy != 'unbounded':
+        raise ProviderError('invalid_configuration', 'API provider batches require an explicit unbounded or configured_limits episode policy')
     return resolve_provider(
         api_provider=manifest['api_provider'],
         provider_config=worker.get('provider_config') or manifest.get('provider_config'),
