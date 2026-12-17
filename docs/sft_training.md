@@ -102,7 +102,7 @@ bash scripts/train_qwen35_4b.sh --gpu 0 --smoke --wandb-mode offline
 
 默认工作根目录是 `/mnt/data/home/liqi/manipulation_sft`，解释器为其下的
 `env/bin/python`，模型是 `models/Qwen3.5-4B/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`。
-当前数据包为 `/mnt/nas/home--liqi/latest94_scene_split_real_tokens17408_20261104`，
+当前数据包为 `/mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_real_tokens17408_20261104`，
 含 2,956 条训练样本和 334 条验证样本，均已通过 17,408 真实 token 上限的编码检查。
 K=2 保持不变；另外 33 条无法达标的训练样本保存在包内 `over_budget/train.jsonl`，
 不进入主训练/验证文件。脚本显式使用 17,408 的预算。启动时仍检查数据包结构、来源与
@@ -190,14 +190,14 @@ processor 编码和反事实 loss-mask 检查，再执行独立的 `manip-train 
 
 本轮低显存版本使用相同的 94 条轨迹和原始场景划分，主数据包含 2,985 条 train、
 334 条 val；4 条受保护上下文仍超长的样本完整保存在新包的 `over_budget/`。
-新数据目录为 `/mnt/nas/home--liqi/latest94_scene_split_img256_real_tokens17408_20261105`，
+新数据目录为 `/mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_img256_real_tokens17408_20261105`，
 对应预检为 `/mnt/data/home/liqi/manipulation_sft/preflights/lowmem_img256_real17408_20261105`。
 使用独立配置与数据检查启动计划：
 
 ```bash
 bash scripts/train_qwen35_4b.sh --gpu 0 \
   --recipe configs/training/qwen35_4b_lora_img256.toml \
-  --data /mnt/nas/home--liqi/latest94_scene_split_img256_real_tokens17408_20261105 \
+  --data /mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_img256_real_tokens17408_20261105 \
   --preflight /mnt/data/home/liqi/manipulation_sft/preflights/lowmem_img256_real17408_20261105 \
   --dry-run
 ```
@@ -217,7 +217,7 @@ W&B 使用独立的 `img64` 标签。方形截图经处理器缩为 256×256，�
 ```bash
 scripts/train_qwen35_4b.sh --gpu 0 \
   --recipe configs/training/qwen35_4b_lora_img64.toml \
-  --data /mnt/nas/home--liqi/latest94_scene_split_img256_real_tokens17408_20261105 \
+  --data /mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_img256_real_tokens17408_20261105 \
   --dry-run
 ```
 
@@ -239,7 +239,7 @@ W&B 标签；原有三个 recipe 和启动脚本默认值保留。压缩范围�
 ```bash
 bash scripts/train_qwen35_4b.sh --gpu 0 \
   --recipe configs/training/qwen35_4b_lora_img64_compact.toml \
-  --data /mnt/nas/home--liqi/latest94_scene_split_img64_compact_real_tokens17408_20261105 \
+  --data /mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_img64_compact_real_tokens17408_20261105 \
   --preflight /mnt/data/home/liqi/manipulation_sft/preflights/lowmem_img64_compact_real17408_20261105 \
   --dry-run
 ```
@@ -311,7 +311,7 @@ recipe 默认长度预算为 16,384，图片 token 上限为每图 1,024。它�
 设置实际的模型目录与每次新建的输出目录：
 
 ```bash
-export SFT_DATA=/mnt/nas/home--liqi/latest94_scene_split_real_tokens17408_20261104
+export SFT_DATA=/mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_real_tokens17408_20261104
 export SFT_MODEL_DIR=/path/to/complete/Qwen3.5-4B
 
 manip-train preflight --data "$SFT_DATA" \

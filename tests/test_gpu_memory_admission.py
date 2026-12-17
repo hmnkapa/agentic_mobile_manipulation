@@ -145,6 +145,46 @@ class SimulatorGpuMemoryAdmissionTests(unittest.TestCase):
             self.assertTrue(runner.resource_admission())
             self.assertIn('--skip-gpu-memory-admission', runner.ssh.call_args.args[0][-1])
 
+    def test_explicit_output_mount_does_not_check_read_only_input_quota(self):
+        with self.host() as root:
+            output = root / 'nas-output'
+            output.mkdir()
+            original = remote.command
+
+            def command(argv):
+                if argv[:2] == ['df', '--output=source']:
+                    self.assertEqual(argv[2:], [str(output)])
+                    return {'exit_code': 0, 'stdout': 'Filesystem\n/nas\n', 'stderr': ''}
+                return original(argv)
+
+            quota = {'stdout': '/dev/local 19922944 20971520 20971520\n'}
+            with patch.object(remote, 'command', side_effect=command), patch.object(remote, 'local_quota', return_value=quota):
+                result = remote.preflight(0, 60400, root, light=True,
+                                          gpu_memory_admission=False, run_root=output)
+            self.assertEqual(result['status'], 'passed')
+            self.assertEqual(result['quota_write_filesystems'], ['/nas'])
+            self.assertIsNone(result['quota_free_bytes'])
+
+    def test_explicit_run_root_reaches_actual_simulator_output_argument(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'preflight').mkdir()
+            output = root / 'nas-runs'
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'tasks': [{'index': 0, 'task': 'fixture', 'run_id': 'fixture_r1',
+                'instance': 301, 'seed': 0, 'instruction': 'Synthetic output-path fixture'}],
+                'agent_profile': 'skills', 'model': 'fixture', 'max_actions': 50, 'max_sim_steps': 20000,
+                'episode_budget_policy': 'unbounded'}))
+            argv = ['behavior100_remote.py', 'simulate', '--manifest', str(manifest), '--data-root', str(root),
+                    '--run-root', str(output), '--gpu', '0', '--port', '60400', '--index', '0', '--unit', 'fixture.service']
+            with patch.object(sys, 'argv', argv), patch.dict(os.environ), \
+                    patch.object(remote, 'preflight', return_value={'status': 'passed', 'gpu_uuid': 'GPU-fixture'}) as check, \
+                    patch.object(remote, 'assets', return_value={'status': 'passed'}), patch.object(remote.os, 'execv') as execute:
+                remote.main()
+            self.assertEqual(check.call_args.kwargs['run_root'], output)
+            command = execute.call_args.args[1]
+            self.assertEqual(command[command.index('--output') + 1], str(output / 'fixture_r1'))
+
     def test_remote_cli_applies_opt_out_in_preflight_and_allocated_simulator_unit(self):
         for mode in ('preflight', 'simulate'):
             for disabled in (False, True):

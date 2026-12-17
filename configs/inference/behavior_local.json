@@ -30,7 +30,7 @@
   "host_slot_memory_gib": 28,
   "host_worker_memory_budget_gib": {"local-v02": null},
   "shared_lease_dir": "/home/liqi/agentic_mobile_manipulation/operations/resource_leases_local",
-  "simulator_appdata_path": "/mnt/nas/home--liqi/simulator_cache/behavior100/gpu1",
+  "simulator_appdata_path": "/mnt/nas/home--liqi/agentic_mobile_manipulation/simulator_cache/behavior100/gpu1",
   "simulator_tmpdir": "/home/liqi/agentic_mobile_manipulation/operations/runtime_local/tmp/behavior100/gpu1",
   "simulator_env": {
     "MAS_VIDEO_RENDER_STRIDE": "1",

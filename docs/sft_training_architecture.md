@@ -20,8 +20,8 @@ CPU 转换整理与训练工具链接口已实现，实际命令见 [训练指�
 
 ## 现有数据对架构的要求
 
-当前数据包位于 `/mnt/nas/home--liqi/latest94_scene_split`。2026 年 11 月 3 日的
-`build.json`、`stats.json` 和 `sample_sources.jsonl` 记录如下：
+当前可用的数据包位于 `/mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_real_tokens17408_20261104`。
+下表保留 2026 年 11 月 3 日初版的 `build.json`、`stats.json` 和 `sample_sources.jsonl` 统计。
 
 | 项目 | 当前值 |
 |---|---|

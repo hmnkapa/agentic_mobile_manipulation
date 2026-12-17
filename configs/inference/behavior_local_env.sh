@@ -3,14 +3,15 @@
 # Keep the existing simulator environment and upstream packages unchanged.
 mas_local_repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 mas_local_runtime="$mas_local_repo/operations/runtime_local"
-mas_local_cache="/mnt/nas/home--liqi/simulator_cache"
+mas_local_nas="/mnt/nas/home--liqi/agentic_mobile_manipulation"
+mas_local_cache="$mas_local_nas/simulator_cache"
 mas_local_reference="/mnt/remote/S134/data2/home/xujingyi/agentic_mobile_manip/src/BEHAVIOR-1K"
 
 export PYTHONPATH="$mas_local_repo/src:$mas_local_reference/OmniGibson:$mas_local_reference/bddl3:$mas_local_reference/joylo"
 export OMNIGIBSON_DATA_PATH="$mas_local_runtime/data/omnigibson"
 export OMNIGIBSON_APPDATA_PATH="$mas_local_cache/behavior100/gpu1"
 export XDG_CACHE_HOME="$mas_local_cache"
-export TMPDIR="$mas_local_runtime/tmp/behavior100/gpu1"
+export TMPDIR="${BEHAVIOR_TMP_ROOT:-$mas_local_nas/behavior_runtime_outputs/runtime_local/tmp}/behavior100/gpu${GAP_BEHAVIOR_GPU_ID:-1}"
 export TORCH_EXTENSIONS_DIR="$mas_local_cache/torch-extensions"
 export CUDA_CACHE_PATH="$mas_local_cache/cuda"
 export ISAAC_PATH="$mas_local_runtime/isaac_runtime"

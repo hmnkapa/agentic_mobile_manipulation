@@ -5,7 +5,7 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 work_root="${SFT_WORK_ROOT:-/mnt/data/home/liqi/manipulation_sft}"
 python_bin="${SFT_PYTHON:-}"
-data="${SFT_DATA:-/mnt/nas/home--liqi/latest94_scene_split_real_tokens17408_20261104}"
+data="${SFT_DATA:-/mnt/nas/home--liqi/agentic_mobile_manipulation/latest94_scene_split_real_tokens17408_20261104}"
 model="${SFT_MODEL_DIR:-}"
 recipe="$repo_root/configs/training/qwen35_4b_lora.toml"
 launch="$repo_root/configs/training/launch/single_gpu.toml"

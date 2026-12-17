@@ -90,7 +90,7 @@ def worker_configs(config):
         lanes = [{'id':f'gpu{gpu}', 'gpu':gpu} for gpu in config['gpus']]
     if not lanes:
         raise ValueError('At least one worker is required')
-    allowed = {'id', 'gpu', 'ssh', 'data_root', 'sim_python', 'sim_env',
+    allowed = {'id', 'gpu', 'ssh', 'data_root', 'simulator_run_root', 'sim_python', 'sim_env',
                'base_port', 'minimum_free_gpu_mib', 'simulator_gpu_memory_admission', 'simulator_memory_max',
                'simulator_env', 'expected_gpu_uuid', 'memory_budget_gib', 'admission_delay_seconds',
                'simulator_appdata_path', 'simulator_tmpdir', 'startup_memory_gib',
@@ -128,6 +128,8 @@ def worker_configs(config):
             raise ValueError('Simulator appdata path must be absolute')
         if merged.get('simulator_tmpdir') and not Path(merged['simulator_tmpdir']).is_absolute():
             raise ValueError('Simulator temporary directory must be absolute')
+        if merged.get('simulator_run_root') and not Path(merged['simulator_run_root']).is_absolute():
+            raise ValueError('Simulator run root must be absolute')
         ids.add(worker_id);devices.add((host,gpu));ports.add((host,port));result.append(merged)
     # Workers are candidates, not simultaneous reservations. Shared host/GPU
     # leases below constrain actual admission across both comparison arms.
@@ -150,7 +152,7 @@ def worker_configs(config):
 
 def runtime_storage_args(config):
     """Check scratch/cache disks separately from potentially remote run output."""
-    paths = [config.get(key) for key in ('simulator_appdata_path', 'simulator_tmpdir')]
+    paths = [config.get(key) for key in ('simulator_run_root', 'simulator_appdata_path', 'simulator_tmpdir')]
     return [arg for path in dict.fromkeys(p for p in paths if p)
             for arg in ('--runtime-storage-path', str(path))]
 
@@ -365,6 +367,8 @@ class Batch:
         if config.get('source_commit') and self.source_info['commit']!=config['source_commit']:
             raise RuntimeError('Frozen executor commit mismatch')
         self.environment={**os.environ,'PYTHONPATH':str(self.source/'src')}
+        if config.get('client_state_root'):
+            self.environment['MAS_CLIENT_STATE_ROOT']=config['client_state_root']
         missing=[k for k in config.get('required_controller_env',[]) if not self.environment.get(k)]
         if missing: raise RuntimeError('Required controller environment variables absent: '+','.join(missing))
         if config.get('controller_path'): self.environment['PATH']=config['controller_path']
@@ -672,6 +676,7 @@ class Batch:
               '--memory-budget-gib',str(self.c.get('memory_budget_gib',28)),
               '--min-free-gpu-mib',str(self.c.get('minimum_free_gpu_mib',0))]
         args += runtime_storage_args(self.c)
+        if self.c.get('simulator_run_root'):args+=['--run-root',self.c['simulator_run_root']]
         args += driver_admission_args(self.c)
         args += gpu_memory_admission_args(self.c)
         args += self.memory_policy_args()
@@ -1002,15 +1007,15 @@ class Batch:
     def run_one(self, row, gpu):
         runid=row['run_id'];port=self.c['base_port']+gpu
         unit=f"mas-b100-{row['index']:03d}-r{row.get('attempt',1)}-{self.c['batch_tag']}.service"
-        remote_run=Path(self.c['data_root'])/'runs'/runid
-        # Model events, project files and status updates must not depend on NAS
-        # publication during execution. Archive this local directory afterwards.
+        remote_run=Path(self.c.get('simulator_run_root',str(Path(self.c['data_root'])/'runs')))/runid
+        # Write model events and status to the configured spool independently
+        # of archive publication; the spool itself may reside on NAS.
         controller,controller_log=self.controller_paths(runid)
         own_unit=False;launch_requested=False;process=None;deadline=None;startup_deadline=None
         native_fault_capture=self.c.get('native_fault_capture',False) is True
         self.update(row,status='running',stage='asset_preflight',started_at=now(),gpu_index=gpu,
                     simulator_unit=unit,simulator_output=str(remote_run),controller_output=str(controller),
-                    controller_log=str(controller_log),controller_storage_policy='local_during_execution',
+                    controller_log=str(controller_log),controller_storage_policy='configured_spool_during_execution',
                     worker_id=self.c['id'],worker_host=self.c['ssh'][-1],runtime_source=str(self.source),
                     port=port,simulator_interpreter=self.c['sim_python'],source=self.source_info,
                     scheduler_source=getattr(self,'scheduler_info',self.source_info),
@@ -1056,6 +1061,7 @@ class Batch:
                 '--min-free-gpu-mib',str(self.c.get('minimum_free_gpu_mib',0)),
                 '--light']
             command += runtime_storage_args(self.c)
+            if self.c.get('simulator_run_root'):command+=['--run-root',self.c['simulator_run_root']]
             command += driver_admission_args(self.c)
             command += gpu_memory_admission_args(self.c)
             command += self.memory_policy_args()

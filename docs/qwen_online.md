@@ -78,8 +78,8 @@ checkpoint 的训练 marker 不覆盖在线配置。
   来源和哈希记录在同目录的 `local_setup.json`。静态资产检查所需的
   `operations/runtime_local/src/BEHAVIOR-1K` 指向已有只读源码。
 - 输出默认在 `/home/liqi/agentic_mobile_manipulation_runs/qwen_behavior/` 下创建独立时间戳目录。
-  仿真输出和临时目录使用本机 NVMe 上的 `operations/runtime_local/`，缓存自 2026-11-09 起写入
-  `/mnt/nas/home--liqi/simulator_cache/`，包括 OmniGibson appdata、XDG、CUDA 和 Torch extensions。
+  仿真输出和临时目录分别位于 `/mnt/nas/home--liqi/agentic_mobile_manipulation/behavior_runtime_outputs/runtime_local/runs/` 和同级的 `tmp/`。
+  缓存位于 `/mnt/nas/home--liqi/agentic_mobile_manipulation/simulator_cache/`，包括 OmniGibson appdata、XDG、CUDA 和 Torch extensions。
   环境文件与 runner 模板使用相同的 NAS 路径；原缓存保留备份，旧缓存路径及
   `operations/runtime_local/cache` 指向新位置，已有运行的 runner 配置保持原记录。
   缓存与临时目录均保留原有 16 GiB 可用空间启动检查，

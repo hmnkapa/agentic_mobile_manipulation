@@ -102,7 +102,7 @@ def runtime_storage_readiness(paths):
 
 def preflight(gpu, port, data_root, min_free_gpu_mib=0, memory_budget_gib=28, *, light=False,
               reserved_host_memory_gib=0, runtime_storage_paths=(), memory_policy=None,
-              validated_driver_version=None, gpu_memory_admission=True):
+              validated_driver_version=None, gpu_memory_admission=True, run_root=None):
     # A worker performs the full version/encoder check once. Resource polling
     # only rechecks quantities that can change while it waits for a GPU lease.
     encoding_check = None
@@ -150,7 +150,7 @@ def preflight(gpu, port, data_root, min_free_gpu_mib=0, memory_budget_gib=28, *,
                                         or selected[4].strip()==validated_driver_version),
               'host_memory_available_40GiB': int(mem['MemAvailable'].split()[0])*1024 > 40*1024**3,
               'cgroup_reclaimable_headroom': cg_free is None or cg_free > memory_budget_gib*1024**3,
-              'data_disk_free_40GiB': shutil.disk_usage(data_root).free > 40*1024**3,
+              'data_disk_free_40GiB': shutil.disk_usage(run_root or data_root).free > 40*1024**3,
               'bridge_port_free': port_free}
     if gpu_memory_admission:
         checks['gpu_capacity'] = ((int(selected[3])-int(selected[2])>=min_free_gpu_mib)
@@ -183,9 +183,12 @@ def preflight(gpu, port, data_root, min_free_gpu_mib=0, memory_budget_gib=28, *,
     # are on separate mounts. Keep the complete diagnostic and validate every
     # configured write filesystem. Fall back to all quotas if df is unavailable.
     quota_devices = None
-    if runtime_storage_paths:
-        queries['quota_write_filesystems'] = command(['df', '--output=source', str(data_root),
-            os.getcwd(), *map(str, runtime_storage_paths)])
+    if run_root is not None or runtime_storage_paths:
+        # An explicit run root separates writable evidence from the installed,
+        # read-only assets and source checkout. Check quotas on output mounts.
+        write_paths=([str(run_root)] if run_root is not None else [str(data_root),os.getcwd()])
+        queries['quota_write_filesystems'] = command(['df', '--output=source',
+            *write_paths, *map(str, runtime_storage_paths)])
         if queries['quota_write_filesystems']['exit_code'] == 0:
             quota_devices = queries['quota_write_filesystems']['stdout'].splitlines()[1:]
             quota_devices = [device.strip() for device in quota_devices if device.strip()]
@@ -264,6 +267,7 @@ def main():
     p.add_argument('--gpu',type=int); p.add_argument('--port',type=int); p.add_argument('--unit'); p.add_argument('--run-id')
     p.add_argument('--data-root',type=Path,required=True)
     p.add_argument('--min-free-gpu-mib',type=int,default=0)
+    p.add_argument('--run-root',type=Path,help='Episode output directory; defaults to data-root/runs')
     p.add_argument('--skip-gpu-memory-admission',action='store_true',
                    help='Skip simulator VRAM capacity admission; keep GPU identity and other resource checks')
     p.add_argument('--memory-budget-gib',type=int,default=28)
@@ -288,7 +292,7 @@ def main():
                                   runtime_storage_paths=a.runtime_storage_path,
                                   memory_policy=memory_policy,
                                   validated_driver_version=a.validated_driver_version,
-                                  gpu_memory_admission=not a.skip_gpu_memory_admission))); return
+                                  gpu_memory_admission=not a.skip_gpu_memory_admission,run_root=a.run_root))); return
     row=manifest_task(manifest,a.index)
     if a.run_id:
         import re
@@ -304,7 +308,7 @@ def main():
                      reserved_host_memory_gib=a.reserved_host_memory_gib,
                      runtime_storage_paths=a.runtime_storage_path,
                      memory_policy=memory_policy, validated_driver_version=a.validated_driver_version,
-                     gpu_memory_admission=not a.skip_gpu_memory_admission)
+                     gpu_memory_admission=not a.skip_gpu_memory_admission,run_root=a.run_root)
     # Persist a second check inside the allocated unit, immediately before startup.
     check_path=a.manifest.parent/'preflight'/f"{row['run_id']}_in_unit.json"
     check_path.write_text(json.dumps(result,indent=2)+'\n')
@@ -320,7 +324,7 @@ def main():
           '--instruction',row['instruction'],'--agent-profile',manifest['agent_profile'],'--record-video',
           '--port',str(a.port),'--controller',manifest.get('controller_client','codex_cli').removesuffix('_cli')+':'+manifest['model'],
           '--max-actions',str(manifest['max_actions']),'--max-sim-steps',str(manifest['max_sim_steps']),
-          '--output',str(a.data_root/'runs'/row['run_id'])]
+          '--output',str((a.run_root if a.run_root is not None else a.data_root/'runs')/row['run_id'])]
     args+=['--goal-skill',manifest.get('goal_skill','hierarchical')]
     if row.get('custom_task_spec'):
         args+=['--custom-task',row['custom_task_spec']]
